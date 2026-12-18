@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Đấu Trường Liên Minh — MOBA 1v1 &amp; 5v5</title>
+<link rel="stylesheet" href="styles/game.css">
+</head>
+<body>
+<div id="stage">
+  <canvas id="gameCanvas"></canvas>
+
+  <!-- TOP SCOREBOARD WITH TURRET HP BARS -->
+  <div id="top-hud">
+    <div class="score-side score-blue">
+      <div class="turret-hud-bar" title="Máu Trụ Xanh (Bảo vệ trụ này!)">
+        <div class="turret-hud-label">TRỤ XANH <span id="blue-turret-pct">100%</span></div>
+        <div class="turret-hud-track"><div class="turret-hud-fill" id="blue-turret-fill" style="width:100%;"></div></div>
+      </div>
+      <div class="score-chip" title="Số mạng hạ gục (Đội Xanh)">
+        <span class="score-icon" style="background:#38bdf8;box-shadow:0 0 6px #38bdf8;"></span>
+        <span id="score-blue">0</span>
+      </div>
+      <div class="score-chip" style="color:#eab308;" title="Chỉ số lính tiêu diệt (CS)">
+        <span class="score-icon" style="background:#eab308;"></span>
+        <span id="stat-blue-extra">0</span>
+      </div>
+    </div>
+    <div class="timer-box" title="Thời gian trận đấu càng lâu, thời gian hồi sinh càng tăng (+2.4s mỗi phút, tối đa 40s)">
+      <div id="match-timer">0:00</div>
+      <div class="timer-label" id="respawn-scale-hint">HS HIỆN TẠI: 5.5s</div>
+    </div>
+    <div class="score-side score-red">
+      <div class="score-chip" style="color:#fb923c;" title="Chỉ số lính tiêu diệt (Đội Đỏ)">
+        <span class="score-icon" style="background:#fb923c;"></span>
+        <span id="stat-red-extra">0</span>
+      </div>
+      <div class="score-chip" title="Số mạng hạ gục (Đội Đỏ)">
+        <span class="score-icon" style="background:#ef4444;box-shadow:0 0 6px #ef4444;"></span>
+        <span id="score-red">0</span>
+      </div>
+      <div class="turret-hud-bar" title="Máu Trụ Đỏ (Phá hủy để chiến thắng!)">
+        <div class="turret-hud-label">TRỤ ĐỎ <span id="red-turret-pct">100%</span></div>
+        <div class="turret-hud-track"><div class="turret-hud-fill" id="red-turret-fill" style="width:100%;"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RESPAWN COUNTDOWN PILLS (PLAYER & ENEMY) -->
+  <div id="respawn-bar">
+    <div class="respawn-pill" id="respawn-pill">
+      BẠN HỒI SINH SAU <span id="respawn-sec">5.5</span>s<span class="respawn-sub" id="respawn-detail"></span>
+    </div>
+    <div class="respawn-pill enemy-pill" id="enemy-respawn-pill">
+      <span id="enemy-respawn-name">JAX</span> HỒI SINH SAU <span id="enemy-respawn-sec">5.5</span>s
+    </div>
+  </div>
+
+  <!-- HELP HINT -->
+  <div id="help-pill">
+    <b>Chuột trái</b>: Di chuyển &amp; Đánh mục tiêu &nbsp;|&nbsp; <b>Chuột phải</b>: Đứng yên tự đánh &nbsp;|&nbsp; <b>Q W E R</b>: Kỹ năng &nbsp;|&nbsp; <b>D F</b>: Bổ trợ &nbsp;|&nbsp; <b>A</b>: Đứng đánh thường &nbsp;|&nbsp; <b>S</b>: Dừng
+  </div>
+
+  <!-- TOP RIGHT CONTROLS -->
+  <div id="top-controls">
+    <button class="hud-btn lobby-btn" id="btn-champ-select">Chọn Tướng &amp; Phép</button>
+    <button class="hud-btn mode-btn" id="btn-mode">Chế độ: 1v1</button>
+    <button class="hud-btn blue-pick" id="btn-swap">Cầm: Master Yi</button>
+    <button class="hud-btn red-pick" id="btn-enemy">Địch: Jax</button>
+    <button class="hud-btn" id="btn-ai">AI: Bật</button>
+    <button class="hud-btn" id="btn-diff">Độ khó: Chuẩn</button>
+    <button class="hud-btn" id="btn-sfx">Âm thanh: Bật</button>
+    <button class="hud-btn" id="btn-reset">Ván mới</button>
+  </div>
+
+  <!-- BOTTOM HEXTECH HUD -->
+  <div id="bottom-hud">
+    <div class="portrait-wrap">
+      <div id="champ-name-tag">MASTER YI</div>
+      <canvas id="portraitCanvas" width="96" height="96"></canvas>
+      <div class="lvl-badge" id="hud-lvl">1</div>
+    </div>
+
+    <div class="hud-panel">
+      <div class="skills-row">
+        <div class="skill-slot passive-slot" data-slot="P">
+          <canvas id="ico-P" width="48" height="48"></canvas>
+          <span class="skill-stack" id="stk-P"></span>
+        </div>
+        <div class="skill-slot" data-slot="Q">
+          <canvas id="ico-Q" width="56" height="56"></canvas>
+          <span class="skill-stack" id="stk-Q"></span>
+          <span class="skill-key">Q</span>
+          <div class="cd-mask" id="cd-Q"></div>
+        </div>
+        <div class="skill-slot" data-slot="W">
+          <canvas id="ico-W" width="56" height="56"></canvas>
+          <span class="skill-stack" id="stk-W"></span>
+          <span class="skill-key">W</span>
+          <div class="cd-mask" id="cd-W"></div>
+        </div>
+        <div class="skill-slot" data-slot="E">
+          <canvas id="ico-E" width="56" height="56"></canvas>
+          <span class="skill-stack" id="stk-E"></span>
+          <span class="skill-key">E</span>
+          <div class="cd-mask" id="cd-E"></div>
+        </div>
+        <div class="skill-slot" data-slot="R">
+          <canvas id="ico-R" width="56" height="56"></canvas>
+          <span class="skill-stack" id="stk-R"></span>
+          <span class="skill-key">R</span>
+          <div class="cd-mask" id="cd-R"></div>
+        </div>
+        <div style="width:2px;height:32px;background:rgba(200,170,110,0.3);margin:0 2px;"></div>
+        <div class="skill-slot sum-slot" data-slot="D">
+          <canvas id="ico-D" width="48" height="48"></canvas>
+          <span class="skill-key">D</span>
+          <div class="cd-mask" id="cd-D"></div>
+        </div>
+        <div class="skill-slot sum-slot" data-slot="F">
+          <canvas id="ico-F" width="48" height="48"></canvas>
+          <span class="skill-key">F</span>
+          <div class="cd-mask" id="cd-F"></div>
+        </div>
+      </div>
+
+      <div class="bars-wrap">
+        <div class="bar-track">
+          <div class="bar-fill" id="hp-fill" style="width:100%;"></div>
+          <div id="shield-fill" style="width:0%;left:0%;"></div>
+          <div class="bar-text" id="hp-text">990 / 990</div>
+        </div>
+        <div class="bar-track res-track">
+          <div class="bar-fill" id="res-fill" style="width:100%;"></div>
+          <div class="bar-text" id="res-text">300 / 300</div>
+        </div>
+        <div class="bar-track xp-track" title="Kinh nghiệm (XP) từ ăn lính &amp; hạ gục đối thủ để lên cấp tăng chỉ số">
+          <div class="bar-fill" id="xp-fill" style="width:0%;"></div>
+          <div class="bar-text" id="xp-text">Lv.1 · 0 / 140 XP</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stats-panel" id="stats-panel">
+      <div class="stat-item"><span>Công:</span><span class="stat-val" id="st-ad">66</span></div>
+      <div class="stat-item"><span>Giáp:</span><span class="stat-val" id="st-arm">33</span></div>
+      <div class="stat-item"><span>TĐĐ:</span><span class="stat-val" id="st-as">0.96</span></div>
+      <div class="stat-item"><span>Kháng P:</span><span class="stat-val" id="st-mr">32</span></div>
+      <div class="stat-item"><span>Tốc Chạy:</span><span class="stat-val" id="st-ms">244</span></div>
+      <div class="stat-item"><span>Lính (CS):</span><span class="stat-val" id="st-cs">0</span></div>
+    </div>
+  </div>
+
+  <!-- MINIMAP -->
+  <div id="minimap-frame">
+    <canvas id="minimapCanvas" width="160" height="160"></canvas>
+  </div>
+
+  <!-- TOOLTIP -->
+  <div id="tooltip"></div>
+
+  <!-- PRE-MATCH CHAMPION & SUMMONER SPELL SELECT OVERLAY -->
+  <div id="champ-select-overlay">
+    <div class="cs-modal">
+      <div class="cs-header">
+        <div>
+          <div class="cs-title">SẢNH CHỌN TƯỚNG &amp; PHÉP BỔ TRỢ</div>
+          <div class="cs-subtitle" id="cs-subtitle">Chế độ 1 vs 1 · Đấu Trường Ionia cổ điển — Chọn tướng và 2 Phép Bổ Trợ (D / F)</div>
+        </div>
+        <div class="cs-mode-switch" role="group" aria-label="Chọn chế độ chơi">
+          <button class="cs-mode-btn active" id="cs-mode-1v1" type="button">
+            <span class="cs-mode-tag">1 vs 1</span>
+            <span class="cs-mode-sub">Đấu Trường Ionia</span>
+          </button>
+          <button class="cs-mode-btn" id="cs-mode-5v5" type="button">
+            <span class="cs-mode-tag">5 vs 5</span>
+            <span class="cs-mode-sub">Bản Đồ 3 Đường</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="cs-submode-row" id="cs-submode-row">
+        <div class="cs-submode-group" role="group" aria-label="Chế độ 1v1">
+          <button class="cs-sub-btn active" id="cs-sub-ai" type="button">Đấu với Máy</button>
+          <button class="cs-sub-btn" id="cs-sub-pvp" type="button">Đấu với Người (Online)</button>
+        </div>
+        <div class="cs-room-bar" id="cs-room-bar" style="display:none;">
+          <div class="cs-room-idle" id="cs-room-idle">
+            <button class="cs-room-btn primary" id="cs-room-create" type="button">Tạo phòng</button>
+            <input class="cs-room-input" id="cs-room-input" type="text" maxlength="120" placeholder="Nhập mã hoặc dán link..." autocomplete="off" spellcheck="false">
+            <button class="cs-room-btn" id="cs-room-join" type="button">Vào phòng</button>
+          </div>
+          <div class="cs-room-active" id="cs-room-active" style="display:none;">
+            <span class="cs-room-label">Mã phòng:</span>
+            <span class="cs-room-code" id="cs-room-code">------</span>
+            <button class="cs-room-btn" id="cs-room-copy-code" type="button">Copy Mã</button>
+            <button class="cs-room-btn primary" id="cs-room-copy-link" type="button">Copy Link</button>
+            <button class="cs-room-btn danger" id="cs-room-leave" type="button">Rời phòng</button>
+          </div>
+          <span class="cs-room-status" id="cs-room-status"></span>
+        </div>
+      </div>
+
+      <div class="cs-body">
+        <!-- LEFT PANEL: PLAYER (BLUE TEAM) + SUMMONER SPELL PICKER -->
+        <div class="cs-panel blue-panel">
+          <div class="cs-side-badge" style="color:#38bdf8;">
+            <span id="cs-blue-badge-title">ĐỘI XANH · TƯỚNG CỦA BẠN</span>
+            <span id="cs-blue-res-tag">NĂNG LƯỢNG</span>
+          </div>
+          <div class="cs-champ-head">
+            <canvas class="cs-portrait" id="cs-blue-portrait" width="96" height="96"></canvas>
+            <div>
+              <div class="cs-champ-name" id="cs-blue-name">Master Yi</div>
+              <div class="cs-champ-role" id="cs-blue-role">Đấu Sĩ / Sát Thủ</div>
+            </div>
+          </div>
+          <div class="cs-stat-strip" id="cs-blue-stats"></div>
+          <div class="cs-skill-list" id="cs-blue-skills"></div>
+
+          <div class="cs-spells-box" id="cs-blue-spells-box">
+            <div class="cs-spells-title">
+              <span id="cs-blue-spells-title">PHÉP BỔ TRỢ CỦA BẠN</span>
+              <span id="cs-blue-spells-hint" style="color:#9fb3cc;font-weight:600;font-size:0.9em;">Nhấp D hoặc F rồi chọn phép</span>
+            </div>
+            <div class="cs-spell-slots">
+              <div class="cs-spell-slot active-slot" id="cs-slot-D">
+                <canvas id="cs-ico-D" width="48" height="48"></canvas>
+                <div class="cs-spell-slot-info">
+                  <span class="cs-spell-key" id="cs-blue-key-D">PHÍM D</span>
+                  <span class="cs-spell-name" id="cs-name-D">Tốc Biến</span>
+                </div>
+              </div>
+              <div class="cs-spell-slot" id="cs-slot-F">
+                <canvas id="cs-ico-F" width="48" height="48"></canvas>
+                <div class="cs-spell-slot-info">
+                  <span class="cs-spell-key" id="cs-blue-key-F">PHÍM F</span>
+                  <span class="cs-spell-name" id="cs-name-F">Thiêu Đốt</span>
+                </div>
+              </div>
+            </div>
+            <div class="cs-spell-grid" id="cs-spell-grid"></div>
+            <div class="cs-spell-desc" id="cs-spell-desc"></div>
+          </div>
+        </div>
+
+        <!-- CENTER PANEL: 22 CHAMPIONS + RANDOM + AI OPTIONS -->
+        <div class="cs-panel">
+          <div class="cs-target-tabs">
+            <button class="cs-tab-btn active-blue" id="cs-tab-blue">Chọn cho: BẠN (Xanh)</button>
+            <button class="cs-tab-btn" id="cs-tab-red">Chọn cho: ĐỊCH (Đỏ)</button>
+          </div>
+          <div class="cs-grid" id="cs-champ-grid"></div>
+          <div class="cs-options">
+            <button class="cs-opt-btn" id="cs-btn-ai">AI Địch: Bật</button>
+            <button class="cs-opt-btn" id="cs-btn-diff">Độ khó AI: Chuẩn</button>
+            <button class="cs-opt-btn" id="cs-btn-sfx">Âm thanh: Bật</button>
+          </div>
+        </div>
+
+        <!-- RIGHT PANEL: ENEMY (RED TEAM) + ENEMY SPELLS -->
+        <div class="cs-panel red-panel">
+          <div class="cs-side-badge" style="color:#f87171;">
+            <span id="cs-red-badge-title">ĐỘI ĐỎ · ĐỐI THỦ</span>
+            <span id="cs-red-res-tag">NĂNG LƯỢNG</span>
+          </div>
+          <div class="cs-champ-head">
+            <canvas class="cs-portrait" id="cs-red-portrait" width="96" height="96"></canvas>
+            <div>
+              <div class="cs-champ-name" id="cs-red-name">Jax</div>
+              <div class="cs-champ-role" id="cs-red-role">Đấu Sĩ / Tay Đôi</div>
+            </div>
+          </div>
+          <div class="cs-stat-strip" id="cs-red-stats"></div>
+          <div class="cs-skill-list" id="cs-red-skills"></div>
+
+          <div class="cs-spells-box" id="cs-red-spells-box">
+            <div class="cs-spells-title">
+              <span id="cs-red-spells-title" style="color:#f87171;">PHÉP BỔ TRỢ ĐỐI THỦ</span>
+              <span id="cs-red-spells-hint" style="color:#9fb3cc;font-weight:600;font-size:0.9em;">Nhấp để đổi phép địch</span>
+            </div>
+            <div class="cs-spell-slots">
+              <div class="cs-spell-slot" id="cs-enemy-slot-D" title="Nhấp để đổi Phép D của đối thủ">
+                <canvas id="cs-enemy-ico-D" width="48" height="48"></canvas>
+                <div class="cs-spell-slot-info">
+                  <span class="cs-spell-key" id="cs-red-key-D" style="color:#fca5a5;">ĐỊCH · D</span>
+                  <span class="cs-spell-name" id="cs-enemy-name-D">Tốc Biến</span>
+                </div>
+              </div>
+              <div class="cs-spell-slot" id="cs-enemy-slot-F" title="Nhấp để đổi Phép F của đối thủ">
+                <canvas id="cs-enemy-ico-F" width="48" height="48"></canvas>
+                <div class="cs-spell-slot-info">
+                  <span class="cs-spell-key" id="cs-red-key-F" style="color:#fca5a5;">ĐỊCH · F</span>
+                  <span class="cs-spell-name" id="cs-enemy-name-F">Thiêu Đốt</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cs-footer">
+        <button class="cs-start-btn" id="cs-start-btn">VÀO TRẬN NGAY! (ENTER)</button>
+        <button class="cs-cancel-btn" id="cs-resume-btn">QUAY LẠI TRẬN</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- END MATCH OVERLAY (ONLY ON TURRET DESTRUCTION) -->
+  <div id="end-overlay">
+    <div class="end-card">
+      <div id="end-title">CHIẾN THẮNG!</div>
+      <div id="end-sub">Trụ Đỏ đã bị phá hủy!</div>
+      <div class="end-stats" id="end-stats"></div>
+      <div class="end-actions">
+        <button class="play-again-btn" id="btn-play-again">ĐẤU VÁN MỚI (SPACE)</button>
+        <button class="play-again-btn secondary-btn" id="btn-end-champ-select">ĐỔI TƯỚNG &amp; PHÉP</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="src/data/champions.js"></script>
+<script src="assets/champions/masteryi.js"></script>
+<script src="assets/champions/jax.js"></script>
+<script src="assets/champions/jarvaniv.js"></script>
+<script src="assets/champions/ezreal.js"></script>
+<script src="assets/champions/leesin.js"></script>
+<script src="assets/champions/yasuo.js"></script>
+<script src="assets/champions/olaf.js"></script>
+<script src="assets/champions/zed.js"></script>
+<script src="assets/champions/trundle.js"></script>
+<script src="assets/champions/xinzhao.js"></script>
+<script src="assets/champions/katarina.js"></script>
+<script src="assets/champions/vayne.js"></script>
+<script src="assets/champions/yone.js"></script>
+<script src="assets/champions/riven.js"></script>
+<script src="assets/champions/rammus.js"></script>
+<script src="assets/champions/leblanc.js"></script>
+<script src="assets/champions/locke.js"></script>
+<script src="assets/champions/shyvana.js"></script>
+<script src="assets/champions/blitzcrank.js"></script>
+<script src="assets/champions/lucian.js"></script>
+<script src="assets/champions/naafiri.js"></script>
+<script src="assets/champions/jayce.js"></script>
+<script src="maps/ionia1v1.js"></script>
+<script src="maps/top.js"></script>
+<script src="src/net.js"></script>
+<script src="src/main.js"></script>
+</body>
+</html>
