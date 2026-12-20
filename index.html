@@ -46,6 +46,12 @@
     </div>
   </div>
 
+  <!-- 5v5 TEAM STATUS STRIP -->
+  <div id="team-strip-5v5" style="display:none;">
+    <div class="ts-row ts-blue" id="team-strip-blue"></div>
+    <div class="ts-row ts-red" id="team-strip-red"></div>
+  </div>
+
   <!-- RESPAWN COUNTDOWN PILLS (PLAYER & ENEMY) -->
   <div id="respawn-bar">
     <div class="respawn-pill" id="respawn-pill">
@@ -58,7 +64,7 @@
 
   <!-- HELP HINT -->
   <div id="help-pill">
-    <b>Chuột trái</b>: Di chuyển &amp; Đánh mục tiêu &nbsp;|&nbsp; <b>Chuột phải</b>: Đứng yên tự đánh &nbsp;|&nbsp; <b>Q W E R</b>: Kỹ năng &nbsp;|&nbsp; <b>D F</b>: Bổ trợ &nbsp;|&nbsp; <b>A</b>: Đứng đánh thường &nbsp;|&nbsp; <b>S</b>: Dừng
+    <b>Chuột trái</b>: Di chuyển &amp; Đánh mục tiêu &nbsp;|&nbsp; <b>Chuột phải</b>: Đứng yên tự đánh &nbsp;|&nbsp; <b>Q W E R</b>: Kỹ năng &nbsp;|&nbsp; <b>D F</b>: Bổ trợ &nbsp;|&nbsp; <b>A</b>: Đứng đánh thường &nbsp;|&nbsp; <b>S</b>: Dừng &nbsp;|&nbsp; <b>B</b>: Biến về
   </div>
 
   <!-- TOP RIGHT CONTROLS -->
@@ -114,13 +120,21 @@
         <div style="width:2px;height:32px;background:rgba(200,170,110,0.3);margin:0 2px;"></div>
         <div class="skill-slot sum-slot" data-slot="D">
           <canvas id="ico-D" width="48" height="48"></canvas>
+          <span class="skill-stack" id="stk-D"></span>
           <span class="skill-key">D</span>
           <div class="cd-mask" id="cd-D"></div>
         </div>
         <div class="skill-slot sum-slot" data-slot="F">
           <canvas id="ico-F" width="48" height="48"></canvas>
+          <span class="skill-stack" id="stk-F"></span>
           <span class="skill-key">F</span>
           <div class="cd-mask" id="cd-F"></div>
+        </div>
+        <div class="skill-slot sum-slot" data-slot="B">
+          <canvas id="ico-B" width="48" height="48"></canvas>
+          <span class="skill-stack" id="stk-B"></span>
+          <span class="skill-key">B</span>
+          <div class="cd-mask" id="cd-B"></div>
         </div>
       </div>
 
@@ -176,8 +190,13 @@
             <span class="cs-mode-tag">5 vs 5</span>
             <span class="cs-mode-sub">Bản Đồ 3 Đường</span>
           </button>
+          <button class="cs-mode-btn" id="btn-load-champions" type="button" title="Chọn thư mục assets/champions để nạp tướng mới">
+            <span class="cs-mode-tag">Nạp tướng</span>
+            <span class="cs-mode-sub">Chọn thư mục</span>
+          </button>
         </div>
       </div>
+      <input id="champion-folder-input" type="file" accept=".js,text/javascript" webkitdirectory directory multiple hidden>
 
       <div class="cs-submode-row" id="cs-submode-row">
         <div class="cs-submode-group" role="group" aria-label="Chế độ 1v1">
@@ -199,6 +218,19 @@
           </div>
           <span class="cs-room-status" id="cs-room-status"></span>
         </div>
+      </div>
+
+      <div class="cs-role-row" id="cs-role-row" style="display:none;">
+        <div class="cs-role-group" role="group" aria-label="Chọn vị trí 5v5">
+          <span class="cs-role-label">VỊ TRÍ CỦA BẠN:</span>
+          <button class="cs-sub-btn active" data-role="auto" type="button">Tự động</button>
+          <button class="cs-sub-btn" data-role="top" type="button">Đường Trên</button>
+          <button class="cs-sub-btn" data-role="jungle" type="button">Đi Rừng</button>
+          <button class="cs-sub-btn" data-role="mid" type="button">Đường Giữa</button>
+          <button class="cs-sub-btn" data-role="adc" type="button">Xạ Thủ</button>
+          <button class="cs-sub-btn" data-role="support" type="button">Hỗ Trợ</button>
+        </div>
+        <div class="cs-team-preview" id="cs-team-preview"></div>
       </div>
 
       <div class="cs-body">
@@ -343,9 +375,27 @@
 <script src="assets/champions/lucian.js"></script>
 <script src="assets/champions/naafiri.js"></script>
 <script src="assets/champions/jayce.js"></script>
+<script src="assets/champions/ahri.js"></script>
+<script src="assets/champions/lux.js"></script>
+<script src="assets/champions/zaahen.js"></script>
+<script src="assets/monsters/neutral-monsters.js"></script>
+<script src="assets/monsters/kobold.js"></script>
+<script src="assets/monsters/harpy.js"></script>
+<script src="assets/monsters/wolf.js"></script>
+<script src="assets/monsters/mud_golem.js"></script>
+<script src="assets/monsters/centaur.js"></script>
+<script src="assets/monsters/satyr.js"></script>
+<script src="assets/monsters/hellbear.js"></script>
+<script src="assets/monsters/ancient_granite.js"></script>
+<script src="assets/monsters/blue_sentinel.js"></script>
+<script src="assets/monsters/red_brambleback.js"></script>
+<script src="assets/monsters/ancient_dragon.js"></script>
+<script src="assets/monsters/roshan.js"></script>
 <script src="maps/ionia1v1.js"></script>
+<script src="maps/jungle.js"></script>
 <script src="maps/top.js"></script>
 <script src="src/net.js"></script>
+<script src="src/ai5v5.js"></script>
 <script src="src/main.js"></script>
 </body>
 </html>

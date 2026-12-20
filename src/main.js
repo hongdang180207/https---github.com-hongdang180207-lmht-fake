@@ -119,6 +119,17 @@
     return team === 'blue' ? LANE_WAYPOINTS_BLUE[lane] : LANE_WAYPOINTS_RED[lane];
   }
   const TURRET_RANGE = 205;
+  const TURRET_RANGE_5V5 = Math.round(TURRET_RANGE * 1.25 * 1.30);
+
+  function getTeamFountain(team) {
+    if (state.gameMode === '5v5') {
+      return team === 'blue'
+        ? { x: 56 * RIFT_SCALE, y: 1224 * RIFT_SCALE, tpX: 64 * RIFT_SCALE, tpY: 1216 * RIFT_SCALE, r: 280 }
+        : { x: 1224 * RIFT_SCALE, y: 56 * RIFT_SCALE, tpX: 1216 * RIFT_SCALE, tpY: 64 * RIFT_SCALE, r: 280 };
+    }
+    const sp = team === 'blue' ? BLUE_SPAWN : RED_SPAWN;
+    return { x: sp.x, y: sp.y, tpX: sp.x, tpY: sp.y, r: 95 };
+  }
 
   const camera = { x: 0, y: 0 };
 
@@ -141,6 +152,7 @@
   const tileCache = new Map();
   let mapRenderer = null;
   let mapRenderer5v5 = null;
+  let map5v5Colliders = null;
   const minimapBgCanvas = document.createElement('canvas');
   minimapBgCanvas.width = 320; minimapBgCanvas.height = 320;
   const minimapBgCtx = minimapBgCanvas.getContext('2d');
@@ -222,13 +234,86 @@
     }
   }
 
+  function pointInPoly(px, py, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i][0], yi = pts[i][1];
+      const xj = pts[j][0], yj = pts[j][1];
+      const hit = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-9) + xi);
+      if (hit) inside = !inside;
+    }
+    return inside;
+  }
+
+  function resolveCirclePolygon(ent, poly) {
+    const b = poly.bbox;
+    if (ent.x < b[0] - ent.r || ent.x > b[2] + ent.r || ent.y < b[1] - ent.r || ent.y > b[3] + ent.r) return false;
+    const pts = poly.pts;
+    let bestD2 = Infinity;
+    let bestCx = ent.x, bestCy = ent.y;
+    let bestAx = 0, bestAy = 0, bestBx = 1, bestBy = 0;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const ax = pts[j][0], ay = pts[j][1];
+      const bx = pts[i][0], by = pts[i][1];
+      const vx = bx - ax, vy = by - ay;
+      const d2 = vx * vx + vy * vy;
+      const t = d2 > 1e-6 ? clamp(((ent.x - ax) * vx + (ent.y - ay) * vy) / d2, 0, 1) : 0;
+      const cx = ax + vx * t;
+      const cy = ay + vy * t;
+      const ex = ent.x - cx, ey = ent.y - cy;
+      const ed2 = ex * ex + ey * ey;
+      if (ed2 < bestD2) {
+        bestD2 = ed2;
+        bestCx = cx; bestCy = cy;
+        bestAx = ax; bestAy = ay; bestBx = bx; bestBy = by;
+      }
+    }
+    const inside = pointInPoly(ent.x, ent.y, pts);
+    const d = Math.sqrt(bestD2);
+    if (!inside && d >= ent.r) return false;
+    let nx, ny;
+    if (d > 1e-5) {
+      if (inside) { nx = (bestCx - ent.x) / d; ny = (bestCy - ent.y) / d; }
+      else { nx = (ent.x - bestCx) / d; ny = (ent.y - bestCy) / d; }
+    } else {
+      const elen = Math.hypot(bestBx - bestAx, bestBy - bestAy) || 1;
+      const pnx = -(bestBy - bestAy) / elen;
+      const pny = (bestBx - bestAx) / elen;
+      const outsidePos = !pointInPoly(bestCx + pnx * 0.5, bestCy + pny * 0.5, pts);
+      nx = outsidePos ? pnx : -pnx;
+      ny = outsidePos ? pny : -pny;
+    }
+    ent.x = bestCx + nx * ent.r;
+    ent.y = bestCy + ny * ent.r;
+    return true;
+  }
+
+  function resolveCircleCapsule(ent, cap) {
+    const pad = cap.r + ent.r;
+    const b = cap.bbox;
+    if (ent.x < b[0] - ent.r || ent.x > b[2] + ent.r || ent.y < b[1] - ent.r || ent.y > b[3] + ent.r) return false;
+    const vx = cap.bx - cap.ax, vy = cap.by - cap.ay;
+    const d2 = vx * vx + vy * vy;
+    const t = d2 > 1e-6 ? clamp(((ent.x - cap.ax) * vx + (ent.y - cap.ay) * vy) / d2, 0, 1) : 0;
+    const cx = cap.ax + vx * t;
+    const cy = cap.ay + vy * t;
+    const dx = ent.x - cx, dy = ent.y - cy;
+    const d = Math.hypot(dx, dy);
+    if (d >= pad) return false;
+    const nx = d > 1e-5 ? dx / d : 0;
+    const ny = d > 1e-5 ? dy / d : 1;
+    ent.x = cx + nx * pad;
+    ent.y = cy + ny * pad;
+    return true;
+  }
+
   function resolveArenaCollisions(ent, ignoreCataclysm = false) {
     const is1v1 = state.gameMode === '1v1';
     const minX = is1v1 ? 76 : 48, maxX = W - minX;
     const minY = is1v1 ? 172 : 48, maxY = H - (is1v1 ? 96 : 48);
     ent.x = clamp(ent.x, minX, maxX);
     ent.y = clamp(ent.y, minY, maxY);
-    if (is1v1 || !ent.isMinion) {
+    if (is1v1) {
       for (let i = 0; i < CIRCLE_OBSTACLES.length; i++) {
         const o = CIRCLE_OBSTACLES[i];
         const dx = ent.x - o.x, dy = ent.y - o.y;
@@ -239,6 +324,24 @@
           const ny = d > 0.001 ? dy / d : 1;
           ent.x = o.x + nx * minD;
           ent.y = o.y + ny * minD;
+        }
+      }
+    } else if (!ent.isMinion && map5v5Colliders) {
+      const { polygons, capsules, circles } = map5v5Colliders;
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < polygons.length; i++) resolveCirclePolygon(ent, polygons[i]);
+        for (let i = 0; i < capsules.length; i++) resolveCircleCapsule(ent, capsules[i]);
+        for (let i = 0; i < circles.length; i++) {
+          const o = circles[i];
+          const dx = ent.x - o.x, dy = ent.y - o.y;
+          const d = Math.hypot(dx, dy);
+          const minD = ent.r + o.r;
+          if (d < minD) {
+            const nx = d > 0.001 ? dx / d : 0;
+            const ny = d > 0.001 ? dy / d : 1;
+            ent.x = o.x + nx * minD;
+            ent.y = o.y + ny * minD;
+          }
         }
       }
     }
@@ -271,7 +374,7 @@
         ent.y = tur.y + ny * minD;
       }
     }
-    if (is1v1 || !ent.isMinion) resolveCircleOBB(ent, BENCH_OBB);
+    if (is1v1) resolveCircleOBB(ent, BENCH_OBB);
     ent.x = clamp(ent.x, minX, maxX);
     ent.y = clamp(ent.y, minY, maxY);
   }
@@ -353,6 +456,20 @@
     flash() { this.tone('sine', 1350, 2400, 0.11, 0.18); this.whoosh(2200, 900, 0.12, 0.18, 3); },
     ignite() { this.whoosh(1200, 2400, 0.32, 0.22, 2.0); this.tone('sawtooth', 420, 620, 0.18, 0.1); },
     shield() { this.tone('sine', 420, 840, 0.2, 0.15); },
+    smite() {
+      this.whoosh(3600, 220, 0.24, 0.34, 1.2);
+      this.tone('sawtooth', 780, 95, 0.22, 0.24);
+      this.tone('triangle', 1480, 420, 0.14, 0.16);
+    },
+    recallStart() {
+      this.tone('sine', 440, 660, 0.22, 0.14);
+      setTimeout(() => this.tone('triangle', 660, 990, 0.28, 0.14), 90);
+      this.whoosh(900, 2200, 0.34, 0.14, 2.8);
+    },
+    recallDone() {
+      this.tone('sine', 784, 1568, 0.26, 0.18);
+      this.whoosh(2400, 600, 0.28, 0.22, 2.4);
+    },
     uiClick() { this.tone('sine', 720, 960, 0.06, 0.10); }
   };
 
@@ -377,8 +494,105 @@
   const CHAMP_TARGET_SCALERS = [];
   const CHAMP_OVERHEAD_STATUS = [];
 
-  for (const def of CHAMPION_LIST) {
-    if (def.sfx) Object.assign(SFX, def.sfx);
+  const feedbackScopeStack = [];
+  let playerHitSfxCd = 0;
+
+  function isPlayerRelated(ent) {
+    if (!ent) return false;
+    if (state.gameMode === '1v1') return true;
+    const pl = getPlayer();
+    if (!pl) return false;
+    return ent === pl || ent.owner === pl || ent.caster === pl;
+  }
+
+  function isPlayerNearby(pos, radius = 900) {
+    if (!pos) return false;
+    if (state.gameMode === '1v1') return true;
+    const pl = getPlayer();
+    if (!pl) return false;
+    return dist(pl.x, pl.y, pos.x, pos.y) <= radius;
+  }
+
+  function isNearCamera(x, y, pad = 220) {
+    if (state.gameMode === '1v1') return true;
+    return x >= camera.x - pad && x <= camera.x + VIEW_W + pad && y >= camera.y - pad && y <= camera.y + VIEW_H + pad;
+  }
+
+  function isFeedbackAllowed() {
+    if (feedbackScopeStack.length > 0) return feedbackScopeStack[feedbackScopeStack.length - 1];
+    return typeof state !== 'undefined' ? state.gameMode === '1v1' : true;
+  }
+
+  function withFeedback(allowed, fn) {
+    feedbackScopeStack.push(!!allowed);
+    try {
+      return fn();
+    } finally {
+      feedbackScopeStack.pop();
+    }
+  }
+
+  let sfxCallDepth = 0;
+  let muteSlashNetUntil = 0;
+  const wrappedSfxKeys = new Set();
+  function wrapSfxKey(sfxKey) {
+    if (wrappedSfxKeys.has(sfxKey)) return;
+    if (typeof SFX[sfxKey] !== 'function' || sfxKey === 'init' || sfxKey === 'whoosh' || sfxKey === 'tone' || sfxKey === 'uiClick') return;
+    const origSfx = SFX[sfxKey];
+    SFX[sfxKey] = function (...args) {
+      if (!isFeedbackAllowed()) return;
+      const isTopLevel = sfxCallDepth === 0;
+      if (isTopLevel && isNetHost() && !state.inChampSelect) {
+        const nowMs = performance.now();
+        if (!(sfxKey === 'slash' && nowMs < muteSlashNetUntil)) {
+          pushNetEvent({ k: 's', n: sfxKey, a: args.length ? args.slice(0, 2) : undefined });
+          if (sfxKey === 'yiDoubleStrike') muteSlashNetUntil = Math.max(muteSlashNetUntil, nowMs + 140);
+          else if (sfxKey === 'yasuoUlt') muteSlashNetUntil = Math.max(muteSlashNetUntil, nowMs + 700);
+        }
+      }
+      sfxCallDepth++;
+      try {
+        return origSfx.apply(this, args);
+      } finally {
+        sfxCallDepth--;
+      }
+    };
+    wrappedSfxKeys.add(sfxKey);
+  }
+  function sortChampVisualHooks() {
+    CHAMP_GROUND_FX_PRE.sort((a, b) => a.order - b.order);
+    CHAMP_GROUND_FX_POST.sort((a, b) => a.order - b.order);
+    CHAMP_RINGS_S1.sort((a, b) => a.order - b.order);
+    CHAMP_RINGS_S2.sort((a, b) => a.order - b.order);
+    CHAMP_RINGS_S3.sort((a, b) => a.order - b.order);
+    CHAMP_RINGS_S4.sort((a, b) => a.order - b.order);
+  }
+  function isPluginDashing(ch) {
+    if (!ch) return false;
+    const def = CHAMPIONS[ch.id];
+    if (def && typeof def.isDashing === 'function') return !!def.isDashing(ch, champApi);
+    return !!ch.ahriDash;
+  }
+  const BUILTIN_CHAMP_IDS = new Set([
+    'masteryi', 'jax', 'jarvaniv', 'ezreal', 'leesin', 'yasuo',
+    'olaf', 'zed', 'trundle', 'xinzhao', 'katarina',
+    'vayne', 'yone', 'riven', 'rammus', 'leblanc',
+    'locke', 'shyvana', 'blitzcrank', 'lucian', 'naafiri', 'jayce', 'ahri'
+  ]);
+  const BUILTIN_MELEE_IDS = new Set([
+    'masteryi', 'jax', 'jarvaniv', 'leesin', 'yasuo',
+    'olaf', 'zed', 'trundle', 'xinzhao', 'katarina',
+    'yone', 'riven', 'rammus', 'locke', 'shyvana', 'blitzcrank', 'naafiri', 'jayce'
+  ]);
+
+  function registerChampionRuntime(def) {
+    if (def.sfx) {
+      for (const sfxKey of Object.keys(def.sfx)) {
+        SFX[sfxKey] = def.sfx[sfxKey];
+        wrappedSfxKeys.delete(sfxKey);
+        wrapSfxKey(sfxKey);
+      }
+    }
     if (def.projectiles) Object.assign(CHAMP_PROJECTILES, def.projectiles);
     if (def.projectileYOffset) Object.assign(CHAMP_PROJ_Y_OFFSET, def.projectileYOffset);
     if (def.slashFx) Object.assign(CHAMP_SLASH_FX, def.slashFx);
@@ -409,52 +623,46 @@
     }
     if (def.getTargetScale) CHAMP_TARGET_SCALERS.push(def);
     if (def.getOverheadStatus) CHAMP_OVERHEAD_STATUS.push(def);
+    sortChampVisualHooks();
   }
-  CHAMP_GROUND_FX_PRE.sort((a, b) => a.order - b.order);
-  CHAMP_GROUND_FX_POST.sort((a, b) => a.order - b.order);
-  CHAMP_RINGS_S1.sort((a, b) => a.order - b.order);
-  CHAMP_RINGS_S2.sort((a, b) => a.order - b.order);
-  CHAMP_RINGS_S3.sort((a, b) => a.order - b.order);
-  CHAMP_RINGS_S4.sort((a, b) => a.order - b.order);
-
-  let sfxCallDepth = 0;
-  let muteSlashNetUntil = 0;
-  for (const sfxKey of Object.keys(SFX)) {
-    if (typeof SFX[sfxKey] !== 'function' || sfxKey === 'init' || sfxKey === 'whoosh' || sfxKey === 'tone' || sfxKey === 'uiClick') continue;
-    const origSfx = SFX[sfxKey];
-    SFX[sfxKey] = function (...args) {
-      const isTopLevel = sfxCallDepth === 0;
-      if (isTopLevel && isNetHost() && !state.inChampSelect) {
-        const nowMs = performance.now();
-        if (!(sfxKey === 'slash' && nowMs < muteSlashNetUntil)) {
-          pushNetEvent({ k: 's', n: sfxKey, a: args.length ? args.slice(0, 2) : undefined });
-          if (sfxKey === 'yiDoubleStrike') muteSlashNetUntil = Math.max(muteSlashNetUntil, nowMs + 140);
-          else if (sfxKey === 'yasuoUlt') muteSlashNetUntil = Math.max(muteSlashNetUntil, nowMs + 700);
-        }
-      }
-      sfxCallDepth++;
-      try {
-        return origSfx.apply(this, args);
-      } finally {
-        sfxCallDepth--;
-      }
-    };
-  }
+  for (const def of CHAMPION_LIST) registerChampionRuntime(def);
+  for (const sfxKey of Object.keys(SFX)) wrapSfxKey(sfxKey);
 
   const champApi = {
     get state() { return state; },
+    get worldWidth() { return W; },
+    get worldHeight() { return H; },
     clamp,
     lerp,
     dist,
+    angleDiff,
+    lvlMult,
     getPlayer,
     getEnemy,
     getOpponent,
+    getAllChampions,
+    getTeamChampions,
+    getEnemyChampions,
     isNearJ4Flag,
     isUnitStealthed,
     getChampScale,
+    getEffectiveAttackRange,
+    findCursorTarget,
+    clearInterruptibleStates,
+    triggerShake,
     drawCommonGroundRings,
     getEffectiveStats,
-    drawMeleeSlash
+    drawMeleeSlash,
+    getEnemyUnits,
+    dealDamage,
+    healChampion,
+    spawnParticles,
+    addFloatText,
+    pointToSegDist,
+    segIntersect,
+    resolveArenaCollisions,
+    castAbility,
+    SFX
   };
 
   // =========================================================================
@@ -492,6 +700,8 @@
         puddles: rCfg.puddles.map(p => ({ ...p, ...mapPoint(p), rx: p.rx / RIFT_SCALE, ry: p.ry / RIFT_SCALE }))
       };
       mapRenderer5v5 = window.GameMaps.createTopRenderer(cfg);
+      map5v5Colliders = (mapRenderer5v5 && mapRenderer5v5.getColliders)
+        ? mapRenderer5v5.getColliders(RIFT_SCALE) : null;
     }
     mapRenderer = mapRenderer5v5;
     tileCache.clear();
@@ -558,13 +768,13 @@
   // =========================================================================
   // 5. CHAMPION, TURRET & MINION DATA DEFINITIONS (ALL 20 CHAMPIONS)
   // =========================================================================
-  function createTurret(team, x, y) {
+  function createTurret(team, x, y, rangeOverride = TURRET_RANGE) {
     return {
       isTurret: true, isChamp: false, isMinion: false,
       id: `turret_${team}`,
       name: team === 'blue' ? 'Trụ Xanh' : 'Trụ Đỏ',
       team, x, y, r: 28,
-      range: TURRET_RANGE,
+      range: rangeOverride,
       maxHp: 2400, hp: 2400,
       armor: 30, mr: 30,
       ad: 135, as: 0.87,
@@ -640,10 +850,12 @@
   function createChampion(type, team, x, y, chosenSpells) {
     const info = CHAMP_INFO[type];
     const gr = CHAMP_GROWTH[type];
+    const pluginDef = CHAMPIONS[type];
     const lvl1As = info.as;
     const baseHp = info.hp;
     const maxManaMap = { ezreal: 360, jarvaniv: 320, xinzhao: 300, masteryi: 300, vayne: 320, rammus: 320, leblanc: 380, locke: 360, blitzcrank: 400, lucian: 350, naafiri: 360, jayce: 375 };
-    const maxMana = maxManaMap[type] || 340;
+    const maxMana = maxManaMap[type] || (pluginDef && Number.isFinite(pluginDef.maxMana) ? pluginDef.maxMana : (info && Number.isFinite(info.maxMana) ? info.maxMana : 340));
+    const maxEnergy = (pluginDef && Number.isFinite(pluginDef.maxEnergy)) ? pluginDef.maxEnergy : ((info && Number.isFinite(info.maxEnergy)) ? info.maxEnergy : 200);
     const spells = chosenSpells
       ? { D: chosenSpells.D, F: chosenSpells.F }
       : { D: info.spells[0], F: info.spells[1] };
@@ -672,7 +884,7 @@
       naafiri:    { Q: 7.5, W: 16.0, E: 8.5, R: 28.0 },
       jayce:      { Q: 7.0, W: 8.5, E: 11.0, R: 4.0 }
     };
-    const maxCds = { ...skillCdMap[type], D: SPELL_META[spells.D].cd, F: SPELL_META[spells.F].cd };
+    const maxCds = { ...(skillCdMap[type] || (pluginDef && pluginDef.cooldowns) || { Q: 8, W: 10, E: 12, R: 30 }), D: SPELL_META[spells.D].cd, F: SPELL_META[spells.F].cd };
     const rMap = { trundle: 24, ezreal: 20, vayne: 20, rammus: 23, leblanc: 19, locke: 21, shyvana: 22, blitzcrank: 25, lucian: 20, naafiri: 20, jayce: 21 };
     const mrMap = { ezreal: 30, vayne: 30, leblanc: 30, rammus: 34, locke: 32, shyvana: 34, blitzcrank: 34, lucian: 30, naafiri: 32, jayce: 32 };
     const msMap = {
@@ -684,14 +896,26 @@
       naafiri: 242, jayce: 238
     };
     const rangeMap = {
-      ezreal: 185, jax: 72, yasuo: 74, olaf: 68, zed: 70, masteryi: 70,
+      ezreal: 185, ahri: 185, jax: 72, yasuo: 74, olaf: 68, zed: 70, masteryi: 70,
       trundle: 76, xinzhao: 78, jarvaniv: 78, leesin: 68, katarina: 68,
       vayne: 185, yone: 74, riven: 68, rammus: 68, leblanc: 185,
       locke: 74, shyvana: 70, blitzcrank: 70, lucian: 185,
       naafiri: 72, jayce: 185
     };
+    const radius = rMap[type] || (pluginDef && Number.isFinite(pluginDef.radius) ? pluginDef.radius : (info && Number.isFinite(info.r) ? info.r : 22));
+    const baseMr = mrMap[type] || (pluginDef && Number.isFinite(pluginDef.mr) ? pluginDef.mr : (info && Number.isFinite(info.mr) ? info.mr : 32));
+    const baseMs = msMap[type] || (pluginDef && Number.isFinite(pluginDef.ms) ? pluginDef.ms : (info && Number.isFinite(info.ms) ? info.ms : 236));
+    const isRangedRole = !!(info && info.role && /Xạ Thủ|Pháp Sư/i.test(info.role));
+    const pluginRange = (pluginDef && Number.isFinite(pluginDef.attackRange)) ? pluginDef.attackRange
+      : ((info && Number.isFinite(info.range)) ? info.range
+        : (((pluginDef && pluginDef.ranged) || (info && info.ranged) || isRangedRole) ? 185 : 70));
+    const attackRange = rangeMap[type] || pluginRange;
+    const critChance = (type === 'yasuo' || type === 'yone') ? 0.45
+      : ((pluginDef && Number.isFinite(pluginDef.critChance)) ? pluginDef.critChance : 0.0);
+    const critMult = type === 'yone' ? 1.60
+      : ((pluginDef && Number.isFinite(pluginDef.critMult)) ? pluginDef.critMult : 1.62);
 
-    return {
+    const ch = {
       isChamp: true, isMinion: false, isTurret: false,
       id: type,
       name: CHAMP_LABEL[type],
@@ -703,23 +927,23 @@
       hpG: gr.hpG, adG: gr.adG, asG: gr.asG, armG: gr.armG, mrG: gr.mrG,
       lvl1As,
 
-      x, y, r: rMap[type] || 22,
+      x, y, r: radius,
       facing: team === 'blue' ? 0 : Math.PI,
       maxHp: baseHp,
       hp: baseHp,
       shield: 0, shieldTimer: 0,
       flow: type === 'yasuo' ? 35 : 0,
-      energy: 200, maxEnergy: 200,
+      energy: maxEnergy, maxEnergy,
       mana: maxMana,
       maxMana,
       baseAd: info.ad,
       baseAs: lvl1As,
       baseArmor: info.arm,
-      baseMr: mrMap[type] || 32,
-      baseMs: msMap[type] || 236,
-      attackRange: rangeMap[type] || 68,
-      critChance: (type === 'yasuo' || type === 'yone') ? 0.45 : 0.0,
-      critMult: type === 'yone' ? 1.60 : 1.62,
+      baseMr,
+      baseMs,
+      attackRange,
+      critChance,
+      critMult,
 
       moveTarget: null,
       attackTarget: null,
@@ -824,6 +1048,8 @@
       yiPTimer: 0,
       yiAlpha: null,
       yiMeditate: null,
+      recall: null,
+      inFountain: false,
       yiWujuTimer: 0,
       yiHighlanderTimer: 0,
       yiDoubleStrikeQueue: null,
@@ -973,11 +1199,40 @@
       turretDmgDealt: 0,
       critsLanded: 0,
       cs: 0,
+      kills: 0,
+      deaths: 0,
+      assists: 0,
+      role: 'mid',
+      isPlayerControlled: false,
+      igniteSource: null,
+      lastDamagedByChamp: null,
+      lastDamagedTime: -99,
+      _aiThinkTimer: Math.random() * 0.14,
+      _strafeSign: Math.random() < 0.5 ? 1 : -1,
+      _wardCd: 6,
+      _navPath: null,
+      _navGoal: null,
+      _navPathAt: -99,
+      _navLastPos: null,
       specialStat: 0,
       respawnTimer: 0,
       lastRespawnInfo: null,
-      alive: true
+      alive: true,
+      brushId: null,
+      brushHidden: false,
+      brushRevealTimer: 0,
+      dragonBuffTimer: 0,
+      roshanBuffTimer: 0,
+      blueBuffTimer: 0,
+      redBuffTimer: 0,
+      redBurnTimer: 0,
+      redBurnTick: 0,
+      redBurnSource: null
     };
+    if (pluginDef && typeof pluginDef.initChampion === 'function') {
+      pluginDef.initChampion(ch, champApi);
+    }
+    return ch;
   }
 
   // =========================================================================
@@ -994,6 +1249,7 @@
     csActiveSpellSlot: 'D',
     playerType: 'masteryi',
     enemyType: 'jax',
+    playerRole: 'auto',
     playerSpells: { D: 'flash', F: 'ignite' },
     enemySpells: { D: 'flash', F: 'ignite' },
     aiEnabled: true,
@@ -1012,10 +1268,15 @@
     attackRangeFlash: 0,
     keys: {},
     fighters: { blue: null, red: null },
+    champions: [],
+    teams: { blue: [], red: [] },
     turrets: { blue: null, red: null },
     backTurrets: { blue: null, red: null },
     laneTurrets: { top: { blue: [], red: [] }, mid: { blue: [], red: [] }, bot: { blue: [], red: [] } },
     minions: [],
+    neutralMonsters: [],
+    jungleCampRespawns: {},
+    jungleInitialized: false,
     wards: [],
     j4Flags: [],
     cataclysms: [],
@@ -1419,7 +1680,7 @@
       if (ch === getPlayer() || (isNetHost() && ch.team === 'red')) {
         addFloatText(ch.x, ch.y - 14, `+${ch.hpG} Máu  +${ch.adG.toFixed(1)} Công  +${ch.armG.toFixed(1)} Giáp`, '#a7f3d0', 11.5);
       }
-      SFX.levelUp();
+      withFeedback(isPlayerRelated(ch), () => SFX.levelUp());
     }
   }
 
@@ -1465,8 +1726,15 @@
   }
 
   function updateExtraScores() {
-    document.getElementById('stat-blue-extra').textContent = state.fighters.blue ? state.fighters.blue.cs : 0;
-    document.getElementById('stat-red-extra').textContent = state.fighters.red ? state.fighters.red.cs : 0;
+    if (state.gameMode === '5v5' && state.teams && state.teams.blue.length > 0) {
+      const bCs = state.teams.blue.reduce((s, c) => s + (c ? c.cs : 0), 0);
+      const rCs = state.teams.red.reduce((s, c) => s + (c ? c.cs : 0), 0);
+      document.getElementById('stat-blue-extra').textContent = bCs;
+      document.getElementById('stat-red-extra').textContent = rCs;
+    } else {
+      document.getElementById('stat-blue-extra').textContent = state.fighters.blue ? state.fighters.blue.cs : 0;
+      document.getElementById('stat-red-extra').textContent = state.fighters.red ? state.fighters.red.cs : 0;
+    }
   }
 
   function showBanner(text, sub = '', color = '#f5d68a', dur = 2.4) {
@@ -1666,8 +1934,53 @@
     netSnapAcc = 0;
     state.remoteKeys = {};
     lastSentArrowKey = '';
-    state.fighters.blue = createChampion(state.playerType, 'blue', BLUE_START.x, BLUE_START.y, state.playerSpells);
-    state.fighters.red = createChampion(state.enemyType, 'red', RED_START.x, RED_START.y, state.enemySpells);
+    state.champions = [];
+    state.teams = { blue: [], red: [] };
+    if (is5v5 && window.GameAI5v5) {
+      window.GameAI5v5.resetMacro();
+      const comp = window.GameAI5v5.composeTeams(
+        state.playerType,
+        state.playerRole,
+        state.playerSpells,
+        state.enemyType,
+        CHAMP_LIST
+      );
+      let playerChamp = null;
+      for (const spec of comp.blue) {
+        const sp = window.GameAI5v5.getFountainSlotPos('blue', spec.role, RIFT_SCALE);
+        const ch = createChampion(spec.id, 'blue', sp.x, sp.y, spec.spells);
+        ch.role = spec.role;
+        ch.isPlayerControlled = !!spec.isPlayer;
+        state.teams.blue.push(ch);
+        state.champions.push(ch);
+        if (spec.isPlayer) playerChamp = ch;
+      }
+      for (const spec of comp.red) {
+        const sp = window.GameAI5v5.getFountainSlotPos('red', spec.role, RIFT_SCALE);
+        const ch = createChampion(spec.id, 'red', sp.x, sp.y, spec.spells);
+        ch.role = spec.role;
+        ch.isPlayerControlled = false;
+        state.teams.red.push(ch);
+        state.champions.push(ch);
+      }
+      state.fighters.blue = playerChamp || state.teams.blue[0];
+      state.fighters.red = state.teams.red.find(c => c.role === state.fighters.blue.role)
+        || state.teams.red.find(c => c.role === 'mid')
+        || state.teams.red[0];
+      if (map5v5Colliders) {
+        window.GameAI5v5.buildNavGrid(map5v5Colliders, W, H);
+      }
+    } else {
+      const bCh = createChampion(state.playerType, 'blue', BLUE_START.x, BLUE_START.y, state.playerSpells);
+      const rCh = createChampion(state.enemyType, 'red', RED_START.x, RED_START.y, state.enemySpells);
+      bCh.role = 'mid'; bCh.isPlayerControlled = true;
+      rCh.role = 'mid'; rCh.isPlayerControlled = false;
+      state.fighters.blue = bCh;
+      state.fighters.red = rCh;
+      state.teams.blue = [bCh];
+      state.teams.red = [rCh];
+      state.champions = [bCh, rCh];
+    }
     lastLocalJayceForm = getPlayer() ? getPlayer().jayceForm : null;
     state.turrets.blue = createTurret('blue', BLUE_TURRET_POS.x, BLUE_TURRET_POS.y);
     state.turrets.red = createTurret('red', RED_TURRET_POS.x, RED_TURRET_POS.y);
@@ -1683,7 +1996,7 @@
     } else {
       for (const lane of ['top', 'mid', 'bot']) for (const team of ['blue', 'red']) {
         state.laneTurrets[lane][team] = LANE_TOWER_POINTS[lane][team].map(([x, y], i) => {
-          const t = createTurret(team, x * RIFT_SCALE, y * RIFT_SCALE);
+          const t = createTurret(team, x * RIFT_SCALE, y * RIFT_SCALE, TURRET_RANGE_5V5);
           t.lane = lane; t.laneOrder = i + 1; t.name = `Trụ ${lane.toUpperCase()} ${team === 'blue' ? 'Xanh' : 'Đỏ'} ${i + 1}`;
           return t;
         });
@@ -1694,8 +2007,8 @@
       state.backTurrets.blue.isBackTurret = true;
       state.backTurrets.red = state.laneTurrets.mid.red[1];
       state.backTurrets.red.isBackTurret = true;
-      camera.x = clamp(BLUE_START.x - VIEW_W / 2, 0, W - VIEW_W);
-      camera.y = clamp(BLUE_START.y - VIEW_H / 2, 0, H - VIEW_H);
+      camera.x = clamp(state.fighters.blue.x - VIEW_W / 2, 0, W - VIEW_W);
+      camera.y = clamp(state.fighters.blue.y - VIEW_H / 2, 0, H - VIEW_H);
     }
     state.scores = { blue: 0, red: 0 };
     document.getElementById('score-blue').textContent = '0';
@@ -1706,6 +2019,9 @@
     document.getElementById('btn-swap').textContent = `Cầm: ${CHAMP_LABEL[localChamp]}`;
     document.getElementById('btn-enemy').textContent = `Địch: ${CHAMP_LABEL[oppChamp]}`;
     state.minions = [];
+    state.neutralMonsters = [];
+    state.jungleCampRespawns = {};
+    state.jungleInitialized = false;
     state.wards = [];
     state.j4Flags = [];
     state.cataclysms = [];
@@ -1722,7 +2038,7 @@
     state.shyvanaFires = [];
     state.naafiriHounds = [];
     state.jayceGates = [];
-    for (const ch of [state.fighters.blue, state.fighters.red]) {
+    for (const ch of getAllChampions()) {
       if (ch && ch.id === 'naafiri') {
         spawnNaafiriHound(ch, false);
         spawnNaafiriHound(ch, false);
@@ -1775,9 +2091,43 @@
     refreshChampSelectUI();
   }
 
+  function getAllChampions() {
+    if (state.champions && state.champions.length > 0) return state.champions;
+    const arr = [];
+    if (state.fighters.blue) arr.push(state.fighters.blue);
+    if (state.fighters.red) arr.push(state.fighters.red);
+    return arr;
+  }
+  function getTeamChampions(team) {
+    if (state.teams && state.teams[team] && state.teams[team].length > 0) return state.teams[team];
+    return state.fighters[team] ? [state.fighters[team]] : [];
+  }
+  function getEnemyChampions(team) {
+    return getTeamChampions(team === 'blue' ? 'red' : 'blue');
+  }
   function getPlayer() { return state.fighters[getLocalTeam()]; }
   function getEnemy() { return state.fighters[getLocalTeam() === 'blue' ? 'red' : 'blue']; }
-  function getOpponent(c) { return c.team === 'blue' ? state.fighters.red : state.fighters.blue; }
+  function getOpponent(c, refX, refY) {
+    if (!c) return state.fighters.red;
+    const enemies = getEnemyChampions(c.team);
+    if (state.gameMode !== '5v5' || enemies.length <= 1) {
+      return c.team === 'blue' ? state.fighters.red : state.fighters.blue;
+    }
+    const rx = Number.isFinite(refX) ? refX : c.x;
+    const ry = Number.isFinite(refY) ? refY : c.y;
+    let best = null, bestD = Infinity;
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || !e.alive || e.untargetableTimer > 0 || isUnitStealthed(e)) continue;
+      const d = dist(rx, ry, e.x, e.y);
+      if (d < bestD) { bestD = d; best = e; }
+    }
+    if (best) return best;
+    if (c.attackTarget && c.attackTarget.isChamp && c.attackTarget.team !== c.team && c.attackTarget.alive) {
+      return c.attackTarget;
+    }
+    return enemies.find(e => e && e.alive) || enemies[0];
+  }
   function getAllTurrets() { return Object.values(state.laneTurrets).flatMap(lane => [...lane.blue, ...lane.red]); }
   function getEnemyTurret(team) {
     const enemyTeam = team === 'blue' ? 'red' : 'blue';
@@ -1791,11 +2141,15 @@
 
   function getEnemyUnits(team, includeTurret = false) {
     const list = [];
-    const opp = team === 'blue' ? state.fighters.red : state.fighters.blue;
-    if (opp && opp.alive && opp.untargetableTimer <= 0) list.push(opp);
+    for (const opp of getEnemyChampions(team)) {
+      if (opp && opp.alive && opp.untargetableTimer <= 0) list.push(opp);
+    }
     for (let i = 0; i < state.minions.length; i++) {
       const m = state.minions[i];
       if (m.alive && m.team !== team) list.push(m);
+    }
+    if (state.gameMode === '5v5') {
+      for (const monster of state.neutralMonsters) if (monster.alive) list.push(monster);
     }
     if (includeTurret) {
       for (const tur of getAllTurrets()) {
@@ -1807,10 +2161,16 @@
 
   function getEffectiveAttackRange(ch) {
     const base = (ch.id === 'jayce' && ch.jayceForm === 'hammer') ? 74 : ch.attackRange;
-    return base
+    let range = base
       + ((ch.qEmpowered > 0 || ch.jaxWEmpowered > 0) ? 25 : 0)
       + (ch.id === 'riven' && ch.rivenRTimer > 0 ? 28 : 0)
       + (ch.id === 'shyvana' && ch.shyDragon ? 42 : 0);
+    const def = CHAMPIONS[ch.id];
+    if (def && typeof def.getAttackRange === 'function') {
+      const custom = def.getAttackRange(ch, range, champApi);
+      if (Number.isFinite(custom)) range = custom;
+    }
+    return range;
   }
 
   function getActiveShadow(owner, kind) {
@@ -1834,7 +2194,381 @@
   // 7. COMPUTED STATS & DAMAGE PIPELINE (CHAMPS, MINIONS & TURRETS)
   // =========================================================================
   function isUnitStealthed(u) {
-    return !!(u && (u.vayneStealthTimer > 0 || u.lbStealthTimer > 0));
+    return !!(u && (u.vayneStealthTimer > 0 || u.lbStealthTimer > 0 || u.brushHidden));
+  }
+
+  function createNeutralMonster(type, camp, index, opts = {}) {
+    const resolvedType = window.GameNeutralMonsters.resolveType
+      ? window.GameNeutralMonsters.resolveType(type) : type;
+    const spec = window.GameNeutralMonsters.types[resolvedType];
+    const openA = camp.openAngle || 0;
+    const total = Math.max(1, camp.types.length);
+    let x = camp.x;
+    let y = camp.y;
+    if (opts.x !== undefined && opts.y !== undefined) {
+      x = opts.x;
+      y = opts.y;
+    } else if (camp.boss) {
+      if (index === 0) {
+        x = camp.x - Math.cos(openA) * 28;
+        y = camp.y - Math.sin(openA) * 20;
+      } else {
+        const sideA = openA + (index % 2 === 0 ? -1.15 : 1.15);
+        x = camp.x + Math.cos(sideA) * 105;
+        y = camp.y + Math.sin(sideA) * 82;
+      }
+    } else if (total > 1) {
+      const a = openA + Math.PI + ((index / (total - 1)) - 0.5) * 1.9;
+      const spread = (index === 0) ? 38 : (62 + (index % 2) * 16);
+      x = camp.x + Math.cos(a) * spread;
+      y = camp.y + Math.sin(a) * spread * 0.72;
+    }
+    const monster = {
+      uid: nextEntityUid++, isNeutral: true, isChamp: false, isMinion: false, isTurret: false,
+      id: `neutral_${resolvedType}`, monsterType: resolvedType, name: spec.name, campId: camp.id,
+      x, y, homeX: x, homeY: y, campCenterX: camp.x, campCenterY: camp.y,
+      homeFacing: openA, r: spec.r, maxHp: spec.hp, hp: spec.hp,
+      armor: spec.armor, mr: spec.mr, ad: spec.ad, as: spec.as, range: spec.range, ms: spec.ms,
+      xpReward: spec.xp, boss: !!spec.boss, bossType: spec.bossType || null,
+      buffType: spec.buffType || camp.buffType || null,
+      shotColor: spec.shotColor || null, shotStyle: spec.shotStyle || null,
+      stompCd: spec.stompCd || 0, stompRadius: spec.stompRadius || 0, stompDmg: spec.stompDmg || 0,
+      stompTimer: (spec.stompCd || 0) * 0.55,
+      splitsInto: spec.splitsInto || null, splitChild: !!opts.splitChild,
+      redBurnTimer: 0, redBurnTick: 0, redBurnSource: null,
+      team: 'neutral', facing: openA,
+      attackTarget: opts.attackTarget || null, aaCd: 0.35 + Math.random() * 0.45, aaAnim: 0, hurtFlash: 0,
+      slowTimer: 0, stunTimer: 0, airborneTimer: 0, airborneZ: 0,
+      silenceTimer: 0, rootTimer: 0, fearTimer: 0, fearSource: null,
+      tauntTimer: 0, tauntTarget: null,
+      lbQMark: null, lockeNails: null, lucianWMark: null, blitzRMark: null,
+      jayceShredTimer: 0, naafiriBleed: null,
+      eImmunity: 0, eMarkedTimer: 0, j4PassiveCd: 0, j4ShredTimer: 0,
+      silverTimer: 0, silverStacks: 0, silverOwner: null,
+      wFluxTimer: 0, wFluxOwner: null, challengedTimer: 0,
+      condemnSlide: null, blitzGrab: null,
+      untargetableTimer: 0, alive: true,
+      aggroRange: spec.boss ? 235 : 155,
+      leashRange: spec.boss ? 480 : 360
+    };
+    if (state.gameMode === '5v5') {
+      resolveArenaCollisions(monster);
+      monster.homeX = monster.x;
+      monster.homeY = monster.y;
+    }
+    return monster;
+  }
+
+  function spawnJungleCamp(camp) {
+    // Prune dead units of this camp so long matches do not accumulate stale corpses.
+    state.neutralMonsters = state.neutralMonsters.filter(m => m.alive || m.campId !== camp.id);
+    camp.types.forEach((type, i) => state.neutralMonsters.push(createNeutralMonster(type, camp, i)));
+    state.jungleCampRespawns[camp.id] = 0;
+  }
+
+  function updateJungleMonsters(dt) {
+    if (state.gameMode !== '5v5' || !window.GameJungle || !window.GameNeutralMonsters) return;
+    if (!state.jungleInitialized) {
+      state.neutralMonsters.length = 0;
+      state.jungleCampRespawns = {};
+      for (const camp of window.GameJungle.camps) spawnJungleCamp(camp);
+      state.jungleInitialized = true;
+    }
+
+    // 1. Update MOBA bush stealth (any same-bush enemy, enemy ward, enemy turret, or attack reveals)
+    const champs = getAllChampions();
+    for (const ch of champs) {
+      if (!ch) continue;
+      const b = ch.alive && window.GameJungle.getBrushAt ? window.GameJungle.getBrushAt(ch.x, ch.y) : null;
+      ch.brushId = b ? b.id : null;
+    }
+    for (const ch of champs) {
+      if (!ch) continue;
+      const wasHidden = !!ch.brushHidden;
+      if (!ch.alive || !ch.brushId) {
+        ch.brushHidden = false;
+        continue;
+      }
+      const oppSameBush = getEnemyChampions(ch.team).some(
+        opp => opp && opp.alive && opp.brushId && opp.brushId === ch.brushId
+      );
+      const wardReveals = state.wards.some(wd => wd && wd.team !== ch.team && dist(wd.x, wd.y, ch.x, ch.y) <= 140);
+      const turretReveals = getAllTurrets().some(tur => tur && tur.alive && tur.team !== ch.team && dist(tur.x, tur.y, ch.x, ch.y) <= tur.range);
+      const attackReveals = (ch.brushRevealTimer || 0) > 0;
+      ch.brushHidden = !(oppSameBush || wardReveals || turretReveals || attackReveals);
+      if (ch.brushHidden && !wasHidden && ch === getPlayer()) {
+        addFloatText(ch.x, ch.y - 24, 'TÀNG HÌNH TRONG BỤI CỎ', '#6ee7b7', 11.5);
+      }
+    }
+
+    // 2. Respawn cleared camps on schedule
+    for (const camp of window.GameJungle.camps) {
+      const campUnits = state.neutralMonsters.filter(m => m.campId === camp.id);
+      if (campUnits.some(m => m.alive)) {
+        state.jungleCampRespawns[camp.id] = 0;
+      } else if (!state.jungleCampRespawns[camp.id]) {
+        state.jungleCampRespawns[camp.id] = state.matchTime + camp.respawn;
+      } else if (state.matchTime >= state.jungleCampRespawns[camp.id]) {
+        spawnJungleCamp(camp);
+      }
+    }
+
+    // 3. Neutral creep AI: aggro, stomp/ranged attacks, leash reset & regen
+    for (const m of state.neutralMonsters) {
+      if (!m.alive) continue;
+      m.aaCd = Math.max(0, m.aaCd - dt);
+      m.aaAnim = Math.max(0, m.aaAnim - dt);
+      m.hurtFlash = Math.max(0, m.hurtFlash - dt);
+      m.slowTimer = Math.max(0, m.slowTimer - dt);
+      m.stunTimer = Math.max(0, m.stunTimer - dt);
+      m.silenceTimer = Math.max(0, m.silenceTimer - dt);
+      m.rootTimer = Math.max(0, m.rootTimer - dt);
+      if (m.fearTimer > 0) {
+        m.fearTimer = Math.max(0, m.fearTimer - dt);
+        if (m.fearTimer <= 0) m.fearSource = null;
+      }
+      if (m.tauntTimer > 0) {
+        m.tauntTimer = Math.max(0, m.tauntTimer - dt);
+        if (m.tauntTimer <= 0 || !m.tauntTarget || !m.tauntTarget.alive) {
+          m.tauntTimer = 0; m.tauntTarget = null;
+        }
+      }
+      if (m.lbQMark) {
+        m.lbQMark.timer -= dt;
+        if (m.lbQMark.timer <= 0) m.lbQMark = null;
+      }
+      if (m.lockeNails) {
+        m.lockeNails.timer -= dt;
+        if (m.lockeNails.timer <= 0) m.lockeNails = null;
+      }
+      if (m.lucianWMark) {
+        m.lucianWMark.timer -= dt;
+        if (m.lucianWMark.timer <= 0) m.lucianWMark = null;
+      }
+      if (m.blitzRMark) {
+        m.blitzRMark.timer -= dt;
+        if (m.blitzRMark.timer <= 0) {
+          const bm = m.blitzRMark;
+          m.blitzRMark = null;
+          if (bm.owner && bm.owner.alive) {
+            dealDamage(bm.owner, m, bm.dmg, 'magic', false, false);
+            state.slashFx.push({ type: 'blitzZap', x: m.x, y: m.y - 10, life: 0.24, maxLife: 0.24 });
+          }
+        }
+        if (!m.alive) continue;
+      }
+      m.jayceShredTimer = Math.max(0, m.jayceShredTimer - dt);
+      if (m.naafiriBleed) {
+        m.naafiriBleed.timer -= dt;
+        m.naafiriBleed.tickAcc -= dt;
+        if (m.naafiriBleed.tickAcc <= 0 && m.naafiriBleed.owner) {
+          m.naafiriBleed.tickAcc += 0.5;
+          dealDamage(m.naafiriBleed.owner, m, m.naafiriBleed.tickDmg, 'phys', false, false);
+          if (!m.alive) continue;
+        }
+        if (m.naafiriBleed.timer <= 0) m.naafiriBleed = null;
+      }
+      m.eImmunity = Math.max(0, m.eImmunity - dt);
+      m.eMarkedTimer = Math.max(0, m.eMarkedTimer - dt);
+      m.j4PassiveCd = Math.max(0, m.j4PassiveCd - dt);
+      m.j4ShredTimer = Math.max(0, m.j4ShredTimer - dt);
+      m.challengedTimer = Math.max(0, m.challengedTimer - dt);
+      if (m.silverTimer > 0) {
+        m.silverTimer -= dt;
+        if (m.silverTimer <= 0) { m.silverStacks = 0; m.silverOwner = null; }
+      }
+      if (m.wFluxTimer > 0) {
+        m.wFluxTimer -= dt;
+        if (m.wFluxTimer <= 0) { m.wFluxTimer = 0; m.wFluxOwner = null; }
+      }
+      if (m.redBurnTimer > 0) {
+        m.redBurnTimer -= dt;
+        m.redBurnTick -= dt;
+        if (m.redBurnTick <= 0 && m.alive) {
+          m.redBurnTick = 0.5;
+          const src = m.redBurnSource;
+          const bDmg = 7 + 1.5 * ((src && src.level) || 1);
+          dealDamage(src, m, bDmg, 'true', false, false);
+          spawnParticles(m.x, m.y - 10, 3, '#fb923c', 55, 0.2, 2.2);
+          if (!m.alive) continue;
+        }
+        if (m.redBurnTimer <= 0) m.redBurnSource = null;
+      }
+      if (m.stompCd > 0) m.stompTimer = Math.max(0, m.stompTimer - dt);
+      if (m.condemnSlide) {
+        stepCondemnSlide(m, dt);
+        continue;
+      }
+      if (m.blitzGrab) {
+        stepBlitzGrab(m, dt);
+        continue;
+      }
+      if (m.airborneTimer > 0) {
+        m.airborneTimer = Math.max(0, m.airborneTimer - dt);
+        m.airborneZ = Math.sin(clamp(m.airborneTimer / 0.8, 0, 1) * Math.PI) * 34;
+        continue;
+      } else {
+        m.airborneZ = 0;
+      }
+      if (m.stunTimer > 0) continue;
+
+      const distFromHome = dist(m.x, m.y, m.homeX, m.homeY);
+      if (m.tauntTimer > 0 && m.tauntTarget && m.tauntTarget.alive && m.tauntTarget.untargetableTimer <= 0) {
+        m.attackTarget = m.tauntTarget;
+      } else if (m.attackTarget && (!m.attackTarget.alive || isUnitStealthed(m.attackTarget)
+        || distFromHome > m.leashRange
+        || dist(m.x, m.y, m.attackTarget.x, m.attackTarget.y) > m.leashRange)) {
+        m.attackTarget = null;
+      }
+      if (!m.attackTarget && distFromHome <= m.leashRange * 0.8) {
+        let target = null, best = m.aggroRange;
+        for (const u of getAllChampions()) {
+          if (!u || !u.alive || u.untargetableTimer > 0 || isUnitStealthed(u)) continue;
+          const d = dist(m.x, m.y, u.x, u.y);
+          if (d < best) { best = d; target = u; }
+        }
+        if (!target) {
+          let bestM = 110;
+          for (const u of state.minions) {
+            if (!u || !u.alive) continue;
+            const d = dist(m.x, m.y, u.x, u.y);
+            if (d < bestM) { bestM = d; target = u; }
+          }
+        }
+        m.attackTarget = target;
+      }
+
+      if (!m.attackTarget) {
+        if (distFromHome > 10) {
+          const backAng = Math.atan2(m.homeY - m.y, m.homeX - m.x);
+          m.facing = backAng;
+          const step = Math.min(distFromHome, Math.max(95, m.ms * 1.15) * dt);
+          m.x += Math.cos(backAng) * step;
+          m.y += Math.sin(backAng) * step;
+        } else {
+          m.facing = m.homeFacing;
+        }
+        if (m.hp < m.maxHp) {
+          m.hp = Math.min(m.maxHp, m.hp + m.maxHp * 0.16 * dt);
+        }
+        continue;
+      }
+
+      const t = m.attackTarget;
+      const d = dist(m.x, m.y, t.x, t.y);
+      const range = m.range + t.r;
+      m.facing = Math.atan2(t.y - m.y, t.x - m.x);
+
+      // Iconic AoE War Stomp / Thunder Clap / Roshan Slam
+      if (m.stompCd > 0 && m.stompTimer <= 0 && d <= m.stompRadius * 0.85) {
+        m.stompTimer = m.stompCd;
+        m.aaAnim = 0.24;
+        const stompCol = m.bossType === 'roshan' ? '#fbbf24' : (m.monsterType === 'hellbear_smasher' ? '#f97316' : '#eab308');
+        state.slashFx.push({ type: 'neutralStomp', x: m.x, y: m.y, r: m.stompRadius, color: stompCol, life: 0.42, maxLife: 0.42 });
+        spawnParticles(m.x, m.y, m.boss ? 22 : 12, stompCol, m.boss ? 165 : 120, 0.36, 3.6);
+        for (const u of [...getAllChampions(), ...state.minions]) {
+          if (!u || !u.alive || u.team === 'neutral' || u.untargetableTimer > 0) continue;
+          if (dist(m.x, m.y, u.x, u.y) <= m.stompRadius + u.r) {
+            dealDamage(m, u, m.stompDmg, 'magic', false, false);
+            u.slowTimer = Math.max(u.slowTimer || 0, 0.65);
+          }
+        }
+        continue;
+      }
+
+      if (d <= range) {
+        if (m.aaCd <= 0) {
+          m.aaCd = 1 / Math.max(0.3, m.as);
+          m.aaAnim = 0.24;
+          if (m.range >= 100) {
+            state.slashFx.push({
+              type: 'neutralShot',
+              sx: m.x, sy: m.y - 18,
+              ex: t.x, ey: t.y - 14,
+              color: m.shotColor || '#f97316',
+              style: m.shotStyle || 'orb',
+              life: 0.24, maxLife: 0.24
+            });
+            spawnParticles(t.x, t.y - 12, 6, m.shotColor || '#f97316', 95, 0.24, 2.8);
+          }
+          dealDamage(m, t, m.ad, 'phys', false, false);
+        }
+      } else if (m.rootTimer <= 0) {
+        const step = Math.min(d - range, m.ms * (m.slowTimer > 0 ? 0.55 : 1) * dt);
+        m.x += Math.cos(m.facing) * step;
+        m.y += Math.sin(m.facing) * step;
+        resolveArenaCollisions(m);
+      }
+    }
+  }
+
+  function handleNeutralMonsterDeath(killer, monster) {
+    monster.alive = false;
+    monster.hp = 0;
+    monster.attackTarget = null;
+    if (killer && killer.isChamp && killer.alive) {
+      grantXp(killer, monster.xpReward, false);
+      killer.specialStat++;
+      addFloatText(killer.x, killer.y - 22, `+${monster.xpReward} XP · ${monster.name}`, '#a7f3d0', 11.5);
+    }
+    spawnParticles(monster.x, monster.y - 8, monster.boss ? 34 : 14, monster.boss ? '#fb923c' : '#a3b18a', monster.boss ? 190 : 115, 0.46, 4.2);
+
+    // Mud Golem splits into 2 Shard Golems (authentic Dota 2 mechanic)
+    if (monster.splitsInto && !monster.splitChild) {
+      const camp = window.GameJungle && window.GameJungle.camps.find(c => c.id === monster.campId);
+      if (camp) {
+        for (const side of [-1, 1]) {
+          state.neutralMonsters.push(createNeutralMonster(monster.splitsInto, camp, 0, {
+            x: monster.x + side * 26,
+            y: monster.y + side * 10,
+            splitChild: true,
+            attackTarget: (killer && killer.alive && killer.team !== 'neutral') ? killer : null
+          }));
+        }
+        spawnParticles(monster.x, monster.y - 6, 16, '#d97706', 120, 0.36, 3.4);
+      }
+    }
+
+    // Blue & Red Buff camp rewards
+    if (monster.buffType === 'blue' && killer && killer.isChamp && killer.alive) {
+      killer.blueBuffTimer = 90;
+      if (killer.maxMana > 0) killer.mana = Math.min(killer.maxMana, killer.mana + killer.maxMana * 0.30);
+      if (killer.id === 'zed' || killer.id === 'leesin') killer.energy = Math.min(killer.maxEnergy, killer.energy + killer.maxEnergy * 0.30);
+      spawnParticles(killer.x, killer.y - 14, 22, '#38bdf8', 145, 0.45, 3.8);
+      addFloatText(killer.x, killer.y - 36, 'BÙA XANH! (+Hồi Năng Lượng & Hồi Chiêu · 90s)', '#38bdf8', 13, true);
+    } else if (monster.buffType === 'red' && killer && killer.isChamp && killer.alive) {
+      killer.redBuffTimer = 90;
+      healChampion(killer, killer.maxHp * 0.20, true);
+      spawnParticles(killer.x, killer.y - 14, 22, '#ef4444', 145, 0.45, 3.8);
+      addFloatText(killer.x, killer.y - 36, 'BÙA ĐỎ! (+Hồi Máu & Thiêu Đốt/Làm Chậm · 90s)', '#f87171', 13, true);
+    }
+
+    // Dragon Pit & Roshan Pit boss kill rewards (team-wide in 5v5!)
+    if (monster.bossType === 'dragon' && killer && killer.isChamp && killer.alive) {
+      const teamLabel = killer.team === 'blue' ? 'ĐỘI XANH' : 'ĐỘI ĐỎ';
+      for (const ally of getTeamChampions(killer.team)) {
+        if (!ally || !ally.alive) continue;
+        healChampion(ally, ally.maxHp * 0.35, ally === getPlayer());
+        ally.dragonBuffTimer = 90;
+      }
+      if (isPlayerRelated(killer) || isPlayerNearby(monster, 750)) {
+        showBanner(`${teamLabel} HẠ GỤC RỒNG HẮC ÁM!`, 'Hồn Rồng: +15% Công Kích & +10% Tốc Chạy (90s)', '#fb923c', 4.0);
+      }
+    } else if (monster.bossType === 'roshan' && killer && killer.isChamp && killer.alive) {
+      const teamLabel = killer.team === 'blue' ? 'ĐỘI XANH' : 'ĐỘI ĐỎ';
+      for (const ally of getTeamChampions(killer.team)) {
+        if (!ally || !ally.alive) continue;
+        ally.hp = ally.maxHp;
+        if (ally.maxMana > 0) ally.mana = ally.maxMana;
+        const aegisShield = 350 + 25 * ally.level;
+        ally.shield = Math.max(ally.shield, aegisShield);
+        ally.shieldTimer = Math.max(ally.shieldTimer || 0, 12.0);
+        ally.roshanBuffTimer = 120;
+      }
+      if (isPlayerRelated(killer) || isPlayerNearby(monster, 750)) {
+        showBanner(`${teamLabel} HẠ GỤC ROSHAN!`, 'Khiên Bất Tử Aegis: Hồi phục & Giáp Ảo Khổng Lồ!', '#fde047', 4.2);
+      }
+    }
   }
 
   function getEffectiveStats(c) {
@@ -1954,6 +2688,10 @@
       if (c.jayceWCharges > 0) as = Math.max(as, 2.35);
     }
 
+    if (c.dragonBuffTimer > 0) {
+      ad *= 1.15;
+      ms *= 1.10;
+    }
     if (c.adSappedTimer > 0) ad = Math.max(20, ad - 12);
     armor = Math.max(0, armor + c.stolenArmor - c.lostArmor);
     mr = Math.max(0, mr + c.stolenMr - c.lostMr);
@@ -1969,13 +2707,25 @@
     if (c.exhaustTimer > 0 && !immuneSlow) ms *= 0.60;
     if (c.slowTimer > 0 && !immuneSlow) ms *= 0.65;
     if (c.blitzWSlowTimer > 0 && !immuneSlow) ms *= 0.72;
-    return { ad, as, armor, mr, ms, ls };
+    const stats = { ad, as, armor, mr, ms, ls };
+    const pluginDef = CHAMPIONS[c.id];
+    if (pluginDef && typeof pluginDef.modifyStats === 'function') {
+      pluginDef.modifyStats(c, stats, champApi);
+      stats.ad = Math.max(1, stats.ad);
+      stats.as = Math.max(0.2, stats.as);
+      stats.armor = Math.max(0, stats.armor);
+      stats.mr = Math.max(0, stats.mr);
+      stats.ms = Math.max(50, stats.ms);
+      stats.ls = Math.max(0, stats.ls);
+    }
+    return stats;
   }
 
   function addFloatText(x, y, text, color, size = 15, bold = true) {
     if (isNetHost() && !state.inChampSelect) {
       pushNetEvent({ k: 't', x: roundNum(x), y: roundNum(y), t: text, c: color, s: size, b: bold });
     }
+    if (state.gameMode === '5v5' && !isNearCamera(x, y, 220)) return;
     state.floatTexts.push({
       x: x + (Math.random() - 0.5) * 18,
       y: y - 34,
@@ -1989,6 +2739,7 @@
     if (isNetHost() && !state.inChampSelect) {
       pushNetEvent({ k: 'p', x: roundNum(x), y: roundNum(y), n: count, c: color, sp: speed, l: life, sz: size });
     }
+    if (state.gameMode === '5v5' && !isNearCamera(x, y, 220)) return;
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
       const sp = speed * (0.35 + Math.random() * 0.85);
@@ -2001,6 +2752,7 @@
   }
 
   function triggerShake(mag, dur = 0.14) {
+    if (!isFeedbackAllowed()) return;
     if (isNetHost() && !state.inChampSelect) {
       pushNetEvent({ k: 'k', m: roundNum(mag), d: roundNum(dur) });
     }
@@ -2031,13 +2783,16 @@
 
   function clearInterruptibleStates(e) {
     if (!e || !e.isChamp) return;
-    e.rChannel = null; e.yiMeditate = null; e.dash = null; e.eDash = null;
+    e.rChannel = null; e.yiMeditate = null; e.recall = null; e.dash = null; e.eDash = null;
     e.qDash = null; e.wDash = null; e.j4EqDash = null; e.jaxQDash = null;
     e.vayneQDash = null; e.yoneQ3Dash = null; e.yoneEDash = null; e.yoneRWindup = null;
     e.rivenQDash = null; e.rivenEDash = null;
     e.rammusQTimer = 0; e.rammusQAge = 0; e.lbWDash = null;
     e.lockeEDash = null; e.lucianEDash = null; e.lucianR = null;
     e.naafiriEDash = null; e.naafiriRWindup = null; e.naafiriRDash = null; e.jayceQJump = null;
+    e.ahriDash = null;
+    const intPlugin = CHAMPIONS[e.id];
+    if (intPlugin && typeof intPlugin.onInterrupt === 'function') intPlugin.onInterrupt(e, champApi);
   }
 
   function applyVayneSilverBolt(vayne, target) {
@@ -2059,7 +2814,7 @@
       vayne.vayneWTarget = null;
       const lm = lvlMult(vayne);
       let trueRaw = Math.max(55 * lm, 50 * lm + 0.085 * target.maxHp);
-      if (target.isMinion) trueRaw = Math.min(trueRaw, 200 * lm);
+      if (target.isMinion || target.isNeutral) trueRaw = Math.min(trueRaw, 220 * lm);
       dealDamage(vayne, target, trueRaw, 'true', false, false);
       vayne.specialStat++;
       state.slashFx.push({ type: 'vayneSilverPop', x: target.x, y: target.y - 14, life: 0.34, maxLife: 0.34 });
@@ -2269,8 +3024,8 @@
       if (tur.target !== attacker) {
         tur.target = attacker;
         tur.heatStacks = 0;
-        SFX.turretWarn();
-        addFloatText(attacker.x, attacker.y - 28, 'BỊ TRỤ BẮN!', '#ef4444', 13);
+        withFeedback(isPlayerRelated(attacker), () => SFX.turretWarn());
+        if (isPlayerRelated(attacker)) addFloatText(attacker.x, attacker.y - 28, 'BỊ TRỤ BẮN!', '#ef4444', 13);
       }
     }
     for (const m of state.minions) {
@@ -2281,11 +3036,48 @@
     }
   }
 
+  let dealDamageHookDepth = 0;
   function dealDamage(attacker, target, rawDmg, type = 'phys', isCrit = false, applyLifesteal = false, isMarkPop = false) {
     if (!target || !target.alive || state.roundOver) return 0;
+    const outerAllowed = isFeedbackAllowed();
+    const playerDealt = isPlayerRelated(attacker);
+    const playerTook = isPlayerRelated(target);
+    const playerInvolved = playerDealt || playerTook;
+    return withFeedback(playerInvolved, () => {
+      if (target.isChamp && attacker && attacker.team !== target.team) {
+        const atkChamp = attacker.isChamp ? attacker : (attacker.owner && attacker.owner.isChamp ? attacker.owner : null);
+        if (atkChamp) {
+          target.lastDamagedByChamp = atkChamp;
+          target.lastDamagedTime = state.matchTime;
+        }
+      }
+
+    // Ahri's Essence Theft window is used by her plugin to decide whether a
+    // champion takedown can extend Spirit Rush and grant another cast.
+    if (attacker && attacker.isChamp && attacker.id === 'ahri' && target.isChamp) {
+      target.ahriEssenceDamager = attacker;
+      target.ahriEssenceDamageTime = state.matchTime;
+    }
 
     if (attacker && attacker.isChamp && target.isChamp) {
       alertTurretAndMinions(attacker, target);
+    }
+    if (attacker && attacker.isChamp && attacker.brushId && target.team !== attacker.team) {
+      attacker.brushRevealTimer = 0.65;
+    }
+    if (target.isNeutral && target.alive && attacker && attacker.team !== 'neutral') {
+      for (const cm of state.neutralMonsters) {
+        if (cm.alive && cm.campId === target.campId && dist(cm.x, cm.y, cm.homeX, cm.homeY) <= cm.leashRange) {
+          if (!cm.attackTarget) cm.attackTarget = attacker;
+        }
+      }
+    }
+    if (attacker && attacker.isChamp && attacker.redBuffTimer > 0 && type === 'phys' && !target.isTurret && target.alive && !isMarkPop) {
+      target.slowTimer = Math.max(target.slowTimer || 0, 1.5);
+      target.redBurnTimer = 3.0;
+      target.redBurnTick = Math.min(target.redBurnTick > 0 ? target.redBurnTick : 0.45, 0.45);
+      target.redBurnSource = attacker;
+      spawnParticles(target.x, target.y - 12, 4, '#ef4444', 65, 0.2, 2.3);
     }
 
     // Exhaust 35% damage reduction on non-true damage
@@ -2393,13 +3185,50 @@
     if (target.isChamp && target.id === 'blitzcrank' && target.alive && target.hp > 0 && target.hp <= target.maxHp * 0.30 && target.blitzPassiveCd <= 0) {
       triggerBlitzBarrier(target);
     }
+    if (target.isChamp && target.alive && target.recall && totalInflicted > 0 && attacker && attacker !== target) {
+      target.recall = null;
+      addFloatText(target.x, target.y - 24, 'BỊ NGẮT BIẾN VỀ!', '#fca5a5', 13);
+    }
+
+    if (dealDamageHookDepth === 0 && totalInflicted > 0) {
+      dealDamageHookDepth++;
+      try {
+        if (attacker && attacker.isChamp) {
+          const atkPlugin = CHAMPIONS[attacker.id];
+          if (atkPlugin && typeof atkPlugin.onDealDamage === 'function') {
+            atkPlugin.onDealDamage(attacker, target, totalInflicted, { type, isCrit, finalDmg, isMarkPop }, champApi);
+          }
+        }
+        if (target.isChamp && target.alive) {
+          const tgtPlugin = CHAMPIONS[target.id];
+          if (tgtPlugin && typeof tgtPlugin.onTakeDamage === 'function') {
+            tgtPlugin.onTakeDamage(target, attacker, totalInflicted, { type, isCrit, finalDmg, isMarkPop }, champApi);
+          }
+        }
+      } finally {
+        dealDamageHookDepth--;
+      }
+    }
+
+    if (playerTook && attacker && attacker.team !== target.team && totalInflicted > 0 && !outerAllowed && playerHitSfxCd <= 0) {
+      playerHitSfxCd = 0.09;
+      if (isCrit || totalInflicted >= target.maxHp * 0.12) {
+        SFX.crit();
+        triggerShake(4.2, 0.14);
+      } else {
+        SFX.slash(totalInflicted >= target.maxHp * 0.06);
+        if (attacker.isChamp || attacker.isTurret) triggerShake(2.2, 0.09);
+      }
+    }
 
     if (target.hp <= 0) {
       if (target.isTurret) handleTurretDestroyed(target.team === 'red' ? 'blue' : 'red', target);
       else if (target.isChamp) handleChampionDeath(attacker, target);
+      else if (target.isNeutral) handleNeutralMonsterDeath(attacker, target);
       else if (target.isMinion) handleMinionDeath(attacker, target);
     }
     return totalInflicted;
+    });
   }
 
   function triggerRammusThorns(rammus, attacker) {
@@ -2683,13 +3512,21 @@
     const isMelee = minion.kind === 'melee';
     const lastHitXp = isMelee ? 60 : 35;
     const proxXp = isMelee ? 20 : 12;
-    const enemyChamp = minion.team === 'blue' ? state.fighters.red : state.fighters.blue;
+    const enemyChampsNear = getEnemyChampions(minion.team).filter(
+      ch => ch && ch.alive && dist(ch.x, ch.y, minion.x, minion.y) <= 390
+    );
 
     if (killer && killer.isChamp && killer.team !== minion.team) {
       killer.cs++;
       updateExtraScores();
-      addFloatText(minion.x, minion.y - 12, `+1 CS · +${lastHitXp} XP`, '#e9d5ff', 11.5);
+      if (killer === getPlayer()) {
+        addFloatText(minion.x, minion.y - 12, `+1 CS · +${lastHitXp} XP`, '#e9d5ff', 11.5);
+      }
       grantXp(killer, lastHitXp, false);
+      // Nearby ally (e.g. Support next to ADC) shares partial XP
+      for (const ally of enemyChampsNear) {
+        if (ally !== killer) grantXp(ally, Math.round(proxXp * 0.9), false);
+      }
       if (killer.id === 'shyvana') {
         killer.shyMinionCount++;
         if (killer.shyMinionCount >= 3) {
@@ -2698,13 +3535,16 @@
           addFloatText(killer.x, killer.y - 22, '+1 VẢY RỒNG', '#fb923c', 12.5);
         }
       }
-    } else if (enemyChamp && enemyChamp.alive && dist(enemyChamp.x, enemyChamp.y, minion.x, minion.y) <= 390) {
-      grantXp(enemyChamp, proxXp, true);
+    } else if (enemyChampsNear.length > 0) {
+      const share = enemyChampsNear.length > 1 ? Math.round(proxXp * 0.85) : proxXp;
+      for (const ec of enemyChampsNear) grantXp(ec, share, ec === getPlayer());
     }
 
-    if (enemyChamp && enemyChamp.alive && enemyChamp.id === 'trundle' && dist(enemyChamp.x, enemyChamp.y, minion.x, minion.y) <= 380) {
-      healChampion(enemyChamp, minion.maxHp * 0.06, true);
-      spawnParticles(enemyChamp.x, enemyChamp.y - 12, 6, '#4ade80', 80, 0.3, 3);
+    for (const ec of enemyChampsNear) {
+      if (ec.id === 'trundle' && dist(ec.x, ec.y, minion.x, minion.y) <= 380) {
+        healChampion(ec, minion.maxHp * 0.06, ec === getPlayer());
+        spawnParticles(ec.x, ec.y - 12, 6, '#4ade80', 80, 0.3, 3);
+      }
     }
   }
 
@@ -2739,6 +3579,7 @@
     victim.jaxRBuffTimer = 0;
     victim.yiAlpha = null;
     victim.yiMeditate = null;
+    victim.recall = null;
     victim.yiWujuTimer = 0;
     victim.yiHighlanderTimer = 0;
     victim.yiPStacks = 0;
@@ -2746,6 +3587,23 @@
     victim.vayneQDash = null;
     victim.vayneQEmpowered = 0;
     victim.vayneStealthTimer = 0;
+    victim.brushId = null;
+    victim.brushHidden = false;
+    victim.brushRevealTimer = 0;
+    if (killer && killer.isChamp && killer.alive && killer.team !== victim.team) {
+      if (victim.blueBuffTimer > 0) {
+        killer.blueBuffTimer = Math.max(killer.blueBuffTimer || 0, Math.max(45, victim.blueBuffTimer));
+        addFloatText(killer.x, killer.y - 42, 'ĐOẠT BÙA XANH!', '#38bdf8', 13, true);
+      }
+      if (victim.redBuffTimer > 0) {
+        killer.redBuffTimer = Math.max(killer.redBuffTimer || 0, Math.max(45, victim.redBuffTimer));
+        addFloatText(killer.x, killer.y - 56, 'ĐOẠT BÙA ĐỎ!', '#f87171', 13, true);
+      }
+    }
+    victim.blueBuffTimer = 0;
+    victim.redBuffTimer = 0;
+    victim.redBurnTimer = 0;
+    victim.redBurnSource = null;
     victim.vayneRTimer = 0;
     if (victim.vayneWTarget) {
       victim.vayneWTarget.silverStacks = 0;
@@ -2848,7 +3706,7 @@
     victim.naafiriRRecast = 0;
     victim.jayceForm = 'cannon';
     victim.jayceOtherCds = { Q: 0, W: 0, E: 0 };
-    victim.maxCds = { ...victim.maxCds, Q: 7.0, W: 8.5, E: 11.0 };
+    if (victim.id === 'jayce') victim.maxCds = { ...victim.maxCds, Q: 7.0, W: 8.5, E: 11.0 };
     victim.jaycePassMs = 0;
     victim.jayceFormProc = 0;
     victim.jayceGateMs = 0;
@@ -2859,6 +3717,16 @@
     victim.jayceQJump = null;
     victim.naafiriBleed = null;
     victim.jayceShredTimer = 0;
+    victim.ahriDash = null;
+    victim.ahriRUntil = 0;
+    victim.ahriRCharges = 0;
+    victim.ahriRRecastCd = 0;
+    victim.ahriWTimer = 0;
+    victim.ahriShots = [];
+    const victimPlugin = CHAMPIONS[victim.id];
+    if (victimPlugin && typeof victimPlugin.onDeath === 'function') {
+      victimPlugin.onDeath(victim, champApi, killer);
+    }
     victim.fearSource = null;
     victim.untargetableTimer = 0;
     state.naafiriHounds = state.naafiriHounds.filter(h => h.owner !== victim);
@@ -2870,22 +3738,54 @@
       victim.subjugate = null;
     }
 
-    triggerShake(7, 0.28);
-    spawnParticles(victim.x, victim.y, 34, victim.team === 'blue' ? '#38bdf8' : '#ef4444', 210, 0.75, 4.8);
-    SFX.thunder();
-
     const killerTeam = victim.team === 'blue' ? 'red' : 'blue';
     state.scores[killerTeam]++;
     document.getElementById('score-blue').textContent = state.scores.blue;
     document.getElementById('score-red').textContent = state.scores.red;
 
-    const killerChamp = killerTeam === 'blue' ? state.fighters.blue : state.fighters.red;
+    let killerChamp = null;
+    if (killer && killer.isChamp && killer.team === killerTeam) killerChamp = killer;
+    else if (killer && killer.owner && killer.owner.isChamp && killer.owner.team === killerTeam) killerChamp = killer.owner;
+    else if (victim.lastDamagedByChamp && victim.lastDamagedByChamp.team === killerTeam && (state.matchTime - (victim.lastDamagedTime || -99)) <= 10) {
+      killerChamp = victim.lastDamagedByChamp;
+    }
+
+    victim.deaths = (victim.deaths || 0) + 1;
+    victim.lastDamagedByChamp = null;
+    victim.igniteSource = null;
+
+    const localPl = getPlayer();
+    const playerDeathOrKill = (state.gameMode === '1v1') || (victim === localPl) || (killerChamp === localPl);
+    if (playerDeathOrKill) {
+      withFeedback(true, () => {
+        triggerShake(7, 0.28);
+        SFX.thunder();
+      });
+      spawnParticles(victim.x, victim.y, 34, victim.team === 'blue' ? '#38bdf8' : '#ef4444', 210, 0.75, 4.8);
+    }
 
     let killXp = 180 + 35 * victim.level;
-    if (victim.level > killerChamp.level) {
-      killXp = Math.round(killXp * (1 + 0.15 * (victim.level - killerChamp.level)));
+    if (killerChamp) {
+      killerChamp.kills = (killerChamp.kills || 0) + 1;
+      if (victim.level > killerChamp.level) {
+        killXp = Math.round(killXp * (1 + 0.15 * (victim.level - killerChamp.level)));
+      }
+      grantXp(killerChamp, killXp, killerChamp === localPl);
     }
-    grantXp(killerChamp, killXp, true);
+    // Assist XP for nearby living allies of the killer team
+    const assistXp = Math.round(killXp * 0.40);
+    for (const ally of getTeamChampions(killerTeam)) {
+      if (!ally || !ally.alive || ally === killerChamp) continue;
+      if (dist(ally.x, ally.y, victim.x, victim.y) <= 900) {
+        ally.assists = (ally.assists || 0) + 1;
+        grantXp(ally, assistXp, ally === localPl);
+      }
+    }
+
+    const killerPlugin = killerChamp && CHAMPIONS[killerChamp.id];
+    if (killerChamp && killerChamp.alive && killerPlugin && typeof killerPlugin.onTakedown === 'function') {
+      killerPlugin.onTakedown(killerChamp, champApi, victim);
+    }
 
     if (killerChamp && killerChamp.alive && killerChamp.id === 'katarina') {
       for (const k of ['Q', 'W', 'E', 'R']) killerChamp.cds[k] = Math.max(0, killerChamp.cds[k] - 15);
@@ -2925,13 +3825,15 @@
       }
     }
 
-    const killerLabel = (killer && killer.isTurret) ? killer.name : ((killer && killer.isMinion) ? 'Lính' : killerChamp.name);
-    showBanner(
-      `${killerLabel.toUpperCase()} ĐÃ HẠ GỤC ${victim.name.toUpperCase()}! (+${killXp} XP)`,
-      `${victim.name} hồi sinh sau ${resp.total.toFixed(1)}s (Cấp ${victim.level}: ${resp.base.toFixed(1)}s + Thời gian trận: +${resp.timeBonus.toFixed(1)}s)`,
-      killerTeam === 'blue' ? '#38bdf8' : '#f87171',
-      2.8
-    );
+    if (playerDeathOrKill) {
+      const killerLabel = (killer && killer.isTurret) ? killer.name : ((killer && killer.isMinion) ? 'Lính' : (killerChamp ? killerChamp.name : 'Trụ'));
+      showBanner(
+        `${killerLabel.toUpperCase()} ĐÃ HẠ GỤC ${victim.name.toUpperCase()}! (+${killXp} XP)`,
+        `${victim.name} hồi sinh sau ${resp.total.toFixed(1)}s (Cấp ${victim.level}: ${resp.base.toFixed(1)}s + Thời gian trận: +${resp.timeBonus.toFixed(1)}s)`,
+        killerTeam === 'blue' ? '#38bdf8' : '#f87171',
+        2.8
+      );
+    }
   }
 
   function showEndOverlay(winnerTeam) {
@@ -2946,23 +3848,46 @@
     const opp = lt === 'red' ? b : r;
     const myKills = lt === 'red' ? state.scores.red : state.scores.blue;
     const oppKills = lt === 'red' ? state.scores.blue : state.scores.red;
-    document.getElementById('end-sub').textContent = winnerTeam === 'blue'
-      ? `Đội Xanh (${b.name} Lv.${b.level}) đã phá hủy Trụ Đỏ sau ${formatTime(state.matchTime)}!`
-      : `Đội Đỏ (${r.name} Lv.${r.level}) đã phá hủy Trụ Xanh sau ${formatTime(state.matchTime)}!`;
+    const is5v5 = state.gameMode === '5v5';
+    if (is5v5) {
+      const btAll = getAllTurrets().filter(t => t && t.team === 'blue');
+      const rtAll = getAllTurrets().filter(t => t && t.team === 'red');
+      const bAlive = btAll.filter(t => t.alive).length;
+      const rAlive = rtAll.filter(t => t.alive).length;
+      const bCsTot = getTeamChampions('blue').reduce((s, c) => s + c.cs, 0);
+      const rCsTot = getTeamChampions('red').reduce((s, c) => s + c.cs, 0);
+      document.getElementById('end-sub').textContent = winnerTeam === 'blue'
+        ? `Đội Xanh (5v5) đã phá hủy toàn bộ Trụ Đỏ sau ${formatTime(state.matchTime)}!`
+        : `Đội Đỏ (5v5) đã phá hủy toàn bộ Trụ Xanh sau ${formatTime(state.matchTime)}!`;
+      document.getElementById('end-stats').innerHTML = `
+        <div>Tỷ số đội (Xanh / Đỏ) <span>${state.scores.blue} - ${state.scores.red}</span></div>
+        <div>K / D / A của Bạn <span>${me.kills || 0} / ${me.deaths || 0} / ${me.assists || 0}</span></div>
+        <div>Cấp độ của Bạn <span>Lv.${me.level} (${me.cs} CS)</span></div>
+        <div>Tổng CS (Xanh / Đỏ) <span>${bCsTot} - ${rCsTot}</span></div>
+        <div>Trụ còn lại (Xanh / Đỏ) <span>${bAlive}/${btAll.length} - ${rAlive}/${rtAll.length}</span></div>
+        <div>ST lên Tướng (Bạn) <span>${Math.round(me.dmgDealt)}</span></div>
+        <div>ST lên Trụ (Bạn) <span>${Math.round(me.turretDmgDealt)}</span></div>
+        <div>Thời gian trận đấu <span>${formatTime(state.matchTime)}</span></div>
+      `;
+    } else {
+      document.getElementById('end-sub').textContent = winnerTeam === 'blue'
+        ? `Đội Xanh (${b.name} Lv.${b.level}) đã phá hủy Trụ Đỏ sau ${formatTime(state.matchTime)}!`
+        : `Đội Đỏ (${r.name} Lv.${r.level}) đã phá hủy Trụ Xanh sau ${formatTime(state.matchTime)}!`;
 
-    const blueTurret = getAlliedTurret('blue'), redTurret = getAlliedTurret('red');
-    const btPct = Math.round((blueTurret.hp / blueTurret.maxHp) * 100);
-    const rtPct = Math.round((redTurret.hp / redTurret.maxHp) * 100);
-    document.getElementById('end-stats').innerHTML = `
-      <div>Cấp độ (Bạn / Địch) <span>Lv.${me.level} - Lv.${opp.level}</span></div>
-      <div>Hạ gục (Bạn / Địch) <span>${myKills} - ${oppKills}</span></div>
-      <div>Lính tiêu diệt (CS) <span>${me.cs} - ${opp.cs}</span></div>
-      <div>Tổng XP tích lũy <span>${Math.round(me.totalXp)} / ${Math.round(opp.totalXp)}</span></div>
-      <div>ST lên Tướng (Bạn / Địch) <span>${Math.round(me.dmgDealt)} / ${Math.round(opp.dmgDealt)}</span></div>
-      <div>ST lên Trụ (Bạn / Địch) <span>${Math.round(me.turretDmgDealt)} / ${Math.round(opp.turretDmgDealt)}</span></div>
-      <div>Máu Trụ Xanh / Đỏ <span>${btPct}% / ${rtPct}%</span></div>
-      <div>Thời gian trận đấu <span>${formatTime(state.matchTime)}</span></div>
-    `;
+      const blueTurret = getAlliedTurret('blue'), redTurret = getAlliedTurret('red');
+      const btPct = Math.round((blueTurret.hp / blueTurret.maxHp) * 100);
+      const rtPct = Math.round((redTurret.hp / redTurret.maxHp) * 100);
+      document.getElementById('end-stats').innerHTML = `
+        <div>Cấp độ (Bạn / Địch) <span>Lv.${me.level} - Lv.${opp.level}</span></div>
+        <div>Hạ gục (Bạn / Địch) <span>${myKills} - ${oppKills}</span></div>
+        <div>Lính tiêu diệt (CS) <span>${me.cs} - ${opp.cs}</span></div>
+        <div>Tổng XP tích lũy <span>${Math.round(me.totalXp)} / ${Math.round(opp.totalXp)}</span></div>
+        <div>ST lên Tướng (Bạn / Địch) <span>${Math.round(me.dmgDealt)} / ${Math.round(opp.dmgDealt)}</span></div>
+        <div>ST lên Trụ (Bạn / Địch) <span>${Math.round(me.turretDmgDealt)} / ${Math.round(opp.turretDmgDealt)}</span></div>
+        <div>Máu Trụ Xanh / Đỏ <span>${btPct}% / ${rtPct}%</span></div>
+        <div>Thời gian trận đấu <span>${formatTime(state.matchTime)}</span></div>
+      `;
+    }
     const playAgainBtn = document.getElementById('btn-play-again');
     if (isNetClient()) {
       playAgainBtn.disabled = true;
@@ -2981,17 +3906,19 @@
     turret.hp = 0;
     const teamStillHasTurrets = getAllTurrets().some(t => t.team === turret.team && t.alive);
     if (teamStillHasTurrets) {
-      SFX.turretBoom();
+      withFeedback(isPlayerNearby(turret, 950), () => SFX.turretBoom());
       spawnParticles(turret.x, turret.y - 25, 48, turret.team === 'blue' ? '#38bdf8' : '#f87171', 230, 0.9, 5);
       showBanner(`${turret.name.toUpperCase()} ĐÃ BỊ PHÁ HỦY!`, 'Đường đã mở. Tiến đến trụ tiếp theo!', turret.team === 'red' ? '#38bdf8' : '#f87171', 2.8);
       return;
     }
     state.roundOver = true;
     state.slowMoTimer = 0.65;
-    triggerShake(14, 0.6);
+    withFeedback(true, () => {
+      triggerShake(14, 0.6);
+      SFX.turretBoom();
+    });
     spawnParticles(turret.x, turret.y - 25, 65, turret.team === 'blue' ? '#38bdf8' : '#f87171', 280, 1.1, 6);
     spawnParticles(turret.x, turret.y - 25, 35, '#fde047', 230, 0.9, 5);
-    SFX.turretBoom();
     if (isNetHost()) {
       window.GameNet.send({ t: 'end', winner: winnerTeam });
     }
@@ -3002,12 +3929,15 @@
   // 8. ABILITY EXECUTION (ALL 20 CHAMPIONS + DYNAMIC SUMMONER SPELLS)
   // =========================================================================
   function findCursorTarget(caster, tx, ty, maxRange, opts = {}) {
-    const { enemyChamp = true, enemyMinions = true, alliedMinions = false } = opts;
+    const { enemyChamp = true, enemyMinions = true, alliedMinions = false, neutralMonsters = enemyMinions } = opts;
     let best = null, bestScore = Infinity;
-    const opp = getOpponent(caster);
-    if (enemyChamp && opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= maxRange) {
-      best = opp;
-      bestScore = dist(tx, ty, opp.x, opp.y) - 10;
+    if (enemyChamp) {
+      for (const opp of getEnemyChampions(caster.team)) {
+        if (opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= maxRange) {
+          const sc = dist(tx, ty, opp.x, opp.y) - 10;
+          if (sc < bestScore) { best = opp; bestScore = sc; }
+        }
+      }
     }
     for (const m of state.minions) {
       if (!m.alive) continue;
@@ -3016,6 +3946,15 @@
       if (dist(caster.x, caster.y, m.x, m.y) <= maxRange) {
         const sc = dist(tx, ty, m.x, m.y);
         if (sc < bestScore) { bestScore = sc; best = m; }
+      }
+    }
+    if (neutralMonsters && state.gameMode === '5v5') {
+      for (const nm of state.neutralMonsters) {
+        if (!nm.alive || nm.untargetableTimer > 0) continue;
+        if (dist(caster.x, caster.y, nm.x, nm.y) <= maxRange) {
+          const sc = dist(tx, ty, nm.x, nm.y);
+          if (sc < bestScore) { bestScore = sc; best = nm; }
+        }
       }
     }
     return best;
@@ -3180,10 +4119,16 @@
   }
 
   function castAbility(caster, slot, tx, ty) {
-    if (!caster.alive || state.roundOver || state.inChampSelect) return false;
-    if (caster.ultAnim || caster.rDash || caster.eDash || caster.qDash || caster.wDash || caster.kickSlide || caster.rWindup || caster.j4EqDash || caster.j4RJump || caster.jaxQDash || caster.yiAlpha || caster.vayneQDash || caster.condemnSlide || caster.yoneQ3Dash || caster.yoneEDash || caster.yoneESnap || caster.yoneRWindup || caster.rivenQDash || caster.rivenEDash || caster.rammusRJump || caster.lbWDash || caster.lockeEDash || caster.shyRJump || caster.lucianEDash || caster.blitzGrab || caster.blitzQCastLock > 0 || caster.naafiriEDash || caster.naafiriRWindup || caster.naafiriRDash || caster.jayceQJump) return false;
+    if (!caster || !caster.alive || state.roundOver || state.inChampSelect) return false;
+    return withFeedback(isPlayerRelated(caster), () => castAbilityInner(caster, slot, tx, ty));
+  }
 
-    const opp = getOpponent(caster);
+  function castAbilityInner(caster, slot, tx, ty) {
+    if (!caster.alive || state.roundOver || state.inChampSelect) return false;
+    const championPlugin = CHAMPIONS[caster.id];
+    if (caster.ultAnim || caster.rDash || caster.eDash || caster.qDash || caster.wDash || caster.kickSlide || caster.rWindup || caster.j4EqDash || caster.j4RJump || caster.jaxQDash || caster.yiAlpha || caster.vayneQDash || caster.condemnSlide || caster.yoneQ3Dash || caster.yoneEDash || caster.yoneESnap || caster.yoneRWindup || caster.rivenQDash || caster.rivenEDash || caster.rammusRJump || caster.lbWDash || caster.lockeEDash || caster.shyRJump || caster.lucianEDash || caster.blitzGrab || caster.blitzQCastLock > 0 || caster.naafiriEDash || caster.naafiriRWindup || caster.naafiriRDash || caster.jayceQJump || isPluginDashing(caster)) return false;
+
+    const opp = getOpponent(caster, tx, ty);
     const stats = getEffectiveStats(caster);
     const lm = lvlMult(caster);
     const angle = Math.atan2(ty - caster.y, tx - caster.x);
@@ -3212,13 +4157,16 @@
       || (caster.id === 'yone' && (slot === 'R' || (slot === 'Q' && caster.yoneQStacks >= 2) || (slot === 'E' && !caster.yoneBody)))
       || (caster.id === 'leesin' && ((slot === 'Q' && caster.qMarkTarget) || (slot === 'W' && caster.wRecastTimer <= 0)))
       || (caster.id === 'masteryi' && slot === 'Q')
-      || (caster.id === 'zed' && ((slot === 'W' && getActiveShadow(caster, 'W')) || slot === 'R'));
+      || (caster.id === 'zed' && ((slot === 'W' && getActiveShadow(caster, 'W')) || slot === 'R'))
+      || (caster.id === 'ahri' && slot === 'R')
+      || (championPlugin && typeof championPlugin.isMobilityCast === 'function' && championPlugin.isMobilityCast(caster, slot, champApi));
     if (caster.rootTimer > 0 && isMobilityCast) {
       addFloatText(caster.x, caster.y - 20, 'BỊ TRÓI CHÂN!', '#e879f9', 13);
       return false;
     }
     if (caster.rChannel && !isChannelSafeSpell) caster.rChannel = null;
     if (caster.yiMeditate && !isChannelSafeSpell) caster.yiMeditate = null;
+    if (caster.recall) caster.recall = null;
 
     // --- JAX E RECAST ---
     if (caster.id === 'jax' && slot === 'E' && caster.jaxETimer > 0) {
@@ -3442,7 +4390,7 @@
       return true;
     }
 
-    if (caster.cds[slot] > 0) return false;
+    if (caster.cds[slot] > 0 && !(championPlugin && typeof championPlugin.canRecast === 'function' && championPlugin.canRecast(caster, slot, champApi))) return false;
 
     // --- DYNAMIC SUMMONER SPELLS (D & F) ---
     if (isSummoner) {
@@ -3498,6 +4446,7 @@
         opp.igniteTimer = 5.0;
         opp.igniteTick = 0.01;
         opp.igniteDmgTick = 16 + (caster.level - 1) * 1.8;
+        opp.igniteSource = caster;
         caster.cds[slot] = caster.maxCds[slot];
         spawnParticles(opp.x, opp.y, 18, '#fb923c', 130, 0.5, 4);
         addFloatText(opp.x, opp.y - 16, 'THIÊU ĐỐT!', '#fb923c', 13);
@@ -3521,7 +4470,71 @@
         SFX.exhaust();
         return true;
       }
+      if (spId === 'smite') {
+        const smiteRange = 440;
+        let tgt = null, bestSc = Infinity;
+        if (state.gameMode === '5v5') {
+          for (const nm of state.neutralMonsters) {
+            if (!nm.alive || nm.untargetableTimer > 0) continue;
+            if (dist(caster.x, caster.y, nm.x, nm.y) <= smiteRange) {
+              const sc = dist(tx, ty, nm.x, nm.y) - (nm.boss ? 36 : 24);
+              if (sc < bestSc) { bestSc = sc; tgt = nm; }
+            }
+          }
+        }
+        for (const m of state.minions) {
+          if (!m.alive || m.team === caster.team) continue;
+          if (dist(caster.x, caster.y, m.x, m.y) <= smiteRange) {
+            const sc = dist(tx, ty, m.x, m.y);
+            if (sc < bestSc) { bestSc = sc; tgt = m; }
+          }
+        }
+        if (!tgt && opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= smiteRange) {
+          tgt = opp;
+        }
+        if (!tgt) {
+          addFloatText(caster.x, caster.y, 'Cần quái rừng, lính hoặc tướng địch trong tầm Trừng Trị (440)!', '#fde047', 11.5);
+          return false;
+        }
+        caster.cds[slot] = caster.maxCds[slot];
+        caster.facing = Math.atan2(tgt.y - caster.y, tgt.x - caster.x);
+        if (tgt.isChamp) {
+          const champDmg = 65 + (caster.level - 1) * 10;
+          dealDamage(caster, tgt, champDmg, 'true', false, false);
+          if (tgt.alive) {
+            if (!(tgt.id === 'olaf' && tgt.rBuffTimer > 0) && !(tgt.id === 'masteryi' && tgt.yiHighlanderTimer > 0)) {
+              tgt.slowTimer = Math.max(tgt.slowTimer, 1.75);
+            }
+          }
+          caster.healSpeedTimer = Math.max(caster.healSpeedTimer || 0, 1.5);
+          state.slashFx.push({ type: 'smiteStrike', x: tgt.x, y: tgt.y, isChamp: true, life: 0.42, maxLife: 0.42 });
+          spawnParticles(tgt.x, tgt.y - 12, 22, '#38bdf8', 175, 0.42, 4.0);
+          spawnParticles(tgt.x, tgt.y - 12, 10, '#fde047', 140, 0.34, 3.2);
+          addFloatText(tgt.x, tgt.y - 24, 'TRỪNG TRỊ TÁI TÊ!', '#38bdf8', 14);
+          SFX.smite();
+        } else {
+          const mobDmg = 450 + (caster.level - 1) * 45;
+          dealDamage(caster, tgt, mobDmg, 'true', false, false);
+          if (tgt.isNeutral && caster.alive) {
+            healChampion(caster, 85 + caster.maxHp * 0.08, true);
+          }
+          state.slashFx.push({ type: 'smiteStrike', x: tgt.x, y: tgt.y, isChamp: false, life: 0.42, maxLife: 0.42 });
+          spawnParticles(tgt.x, tgt.y - 12, 26, '#fbbf24', 190, 0.46, 4.2);
+          spawnParticles(tgt.x, tgt.y - 12, 12, '#fef08a', 145, 0.36, 3.4);
+          triggerShake(5, 0.16);
+          addFloatText(tgt.x, tgt.y - 26, 'TRỪNG TRỊ!', '#fde047', 14.5);
+          SFX.smite();
+        }
+        return true;
+      }
       return false;
+    }
+
+    // Champion files may provide their complete skill logic without editing the engine.
+    const pluginDef = CHAMPIONS[caster.id];
+    if (!isSummoner && pluginDef && typeof pluginDef.castAbility === 'function') {
+      const handled = pluginDef.castAbility(caster, slot, tx, ty, champApi);
+      if (handled !== undefined && handled !== null) return !!handled;
     }
 
     // ======================= MASTER YI SKILLS =======================
@@ -3604,14 +4617,24 @@
         if (caster.mana < 55) { addFloatText(caster.x, caster.y, 'Không đủ Năng Lượng!', '#60a5fa', 12); return false; }
         const maxRange = 345;
         let tgt = null, bestSc = 82;
-        if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= maxRange) {
-          const dc = dist(tx, ty, opp.x, opp.y);
-          if (dc < bestSc) { bestSc = dc; tgt = opp; }
+        for (const ec of getEnemyChampions(caster.team)) {
+          if (ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && dist(caster.x, caster.y, ec.x, ec.y) <= maxRange) {
+            const dc = dist(tx, ty, ec.x, ec.y);
+            if (dc < bestSc) { bestSc = dc; tgt = ec; }
+          }
         }
         for (const m of state.minions) {
           if (m.alive && dist(caster.x, caster.y, m.x, m.y) <= maxRange) {
             const dc = dist(tx, ty, m.x, m.y);
             if (dc < bestSc) { bestSc = dc; tgt = m; }
+          }
+        }
+        if (state.gameMode === '5v5') {
+          for (const nm of state.neutralMonsters) {
+            if (nm.alive && nm.untargetableTimer <= 0 && dist(caster.x, caster.y, nm.x, nm.y) <= maxRange) {
+              const dc = dist(tx, ty, nm.x, nm.y);
+              if (dc < bestSc) { bestSc = dc; tgt = nm; }
+            }
           }
         }
         for (const wd of state.wards) {
@@ -3872,22 +4895,54 @@
 
         const enTur = getEnemyTurret(caster.team);
         let boltTarget = null;
-        if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && opp.wFluxTimer > 0 && opp.wFluxOwner === caster && dist(caster.x, caster.y, opp.x, opp.y) <= 345) {
-          boltTarget = opp;
-        } else if (enTur && enTur.alive && enTur.wFluxTimer > 0 && enTur.wFluxOwner === caster && dist(caster.x, caster.y, enTur.x, enTur.y) <= 345) {
+        let bestFluxChampD = 345;
+        for (const ec of getEnemyChampions(caster.team)) {
+          if (ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && ec.wFluxTimer > 0 && ec.wFluxOwner === caster) {
+            const dc = dist(caster.x, caster.y, ec.x, ec.y);
+            if (dc <= bestFluxChampD) { bestFluxChampD = dc; boltTarget = ec; }
+          }
+        }
+        if (!boltTarget && enTur && enTur.alive && enTur.wFluxTimer > 0 && enTur.wFluxOwner === caster && dist(caster.x, caster.y, enTur.x, enTur.y) <= 345) {
           boltTarget = enTur;
-        } else if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= 330) {
-          boltTarget = opp;
-        } else {
-          let bestD = 330;
-          for (const m of state.minions) {
-            if (m.alive && m.team !== caster.team) {
-              const dm = dist(caster.x, caster.y, m.x, m.y);
-              if (dm < bestD) { bestD = dm; boltTarget = m; }
+        }
+        if (!boltTarget) {
+          if (state.gameMode === '5v5') {
+            let bestMarkD = 345;
+            for (const nm of state.neutralMonsters) {
+              if (nm.alive && nm.untargetableTimer <= 0 && nm.wFluxTimer > 0 && nm.wFluxOwner === caster) {
+                const dn = dist(caster.x, caster.y, nm.x, nm.y);
+                if (dn <= bestMarkD) { bestMarkD = dn; boltTarget = nm; }
+              }
             }
           }
-          if (!boltTarget && enTur && enTur.alive && dist(caster.x, caster.y, enTur.x, enTur.y) <= 330) {
-            boltTarget = enTur;
+          if (!boltTarget) {
+            let bestCD = 330;
+            for (const ec of getEnemyChampions(caster.team)) {
+              if (ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec)) {
+                const dc = dist(caster.x, caster.y, ec.x, ec.y);
+                if (dc <= bestCD) { bestCD = dc; boltTarget = ec; }
+              }
+            }
+          }
+          if (!boltTarget) {
+            let bestD = 330;
+            for (const m of state.minions) {
+              if (m.alive && m.team !== caster.team) {
+                const dm = dist(caster.x, caster.y, m.x, m.y);
+                if (dm < bestD) { bestD = dm; boltTarget = m; }
+              }
+            }
+            if (state.gameMode === '5v5') {
+              for (const nm of state.neutralMonsters) {
+                if (nm.alive && nm.untargetableTimer <= 0) {
+                  const dn = dist(caster.x, caster.y, nm.x, nm.y);
+                  if (dn < bestD) { bestD = dn; boltTarget = nm; }
+                }
+              }
+            }
+            if (!boltTarget && enTur && enTur.alive && dist(caster.x, caster.y, enTur.x, enTur.y) <= 330) {
+              boltTarget = enTur;
+            }
           }
         }
         if (boltTarget) {
@@ -4112,8 +5167,11 @@
       if (slot === 'E') {
         if (caster.dash) return false;
         let target = null, bestSc = Infinity;
-        if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= 245 && caster.eTargetImmunity <= 0) {
-          target = opp; bestSc = dist(tx, ty, opp.x, opp.y);
+        for (const ec of getEnemyChampions(caster.team)) {
+          if (ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && dist(caster.x, caster.y, ec.x, ec.y) <= 245 && caster.eTargetImmunity <= 0) {
+            const sc = dist(tx, ty, ec.x, ec.y);
+            if (sc < bestSc) { target = ec; bestSc = sc; }
+          }
         }
         for (const m of state.minions) {
           if (m.alive && m.team !== caster.team && m.eImmunity <= 0 && dist(caster.x, caster.y, m.x, m.y) <= 245) {
@@ -4121,8 +5179,16 @@
             if (sc < bestSc) { bestSc = sc; target = m; }
           }
         }
+        if (state.gameMode === '5v5') {
+          for (const nm of state.neutralMonsters) {
+            if (nm.alive && nm.untargetableTimer <= 0 && (nm.eImmunity || 0) <= 0 && dist(caster.x, caster.y, nm.x, nm.y) <= 245) {
+              const sc = dist(tx, ty, nm.x, nm.y);
+              if (sc < bestSc) { bestSc = sc; target = nm; }
+            }
+          }
+        }
         if (!target) {
-          addFloatText(caster.x, caster.y, 'Cần lính hoặc tướng địch gần để lướt E!', '#cbd5e1', 11.5);
+          addFloatText(caster.x, caster.y, 'Cần lính, quái rừng hoặc tướng địch gần để lướt E!', '#cbd5e1', 11.5);
           return false;
         }
         const dir = Math.atan2(target.y - caster.y, target.x - caster.x);
@@ -4140,22 +5206,28 @@
       }
 
       if (slot === 'R') {
-        if (!opp.alive || opp.airborneTimer <= 0 || opp.untargetableTimer > 0) {
-          addFloatText(caster.x, caster.y, 'Cần tướng địch bị Hất Tung!', '#fca5a5', 12);
-          return false;
+        let rTgt = null, bestRD = Infinity;
+        for (const ec of getEnemyChampions(caster.team)) {
+          if (!ec || !ec.alive || ec.airborneTimer <= 0 || ec.untargetableTimer > 0) continue;
+          const dc = dist(caster.x, caster.y, ec.x, ec.y);
+          if (dc <= 540) {
+            const curD = dist(tx, ty, ec.x, ec.y);
+            if (curD < bestRD) { bestRD = curD; rTgt = ec; }
+          }
         }
-        if (dist(caster.x, caster.y, opp.x, opp.y) > 540) {
-          addFloatText(caster.x, caster.y, 'Ngoài tầm Trăn Trối!', '#fca5a5', 12);
+        if (!rTgt) {
+          const anyAir = getEnemyChampions(caster.team).some(ec => ec && ec.alive && ec.airborneTimer > 0 && ec.untargetableTimer <= 0);
+          addFloatText(caster.x, caster.y, anyAir ? 'Ngoài tầm Trăn Trối!' : 'Cần tướng địch bị Hất Tung!', '#fca5a5', 12);
           return false;
         }
         caster.cds.R = caster.maxCds.R;
         caster.dash = null; caster.flow = 100; caster.qStacks = 0; caster.qStackTimer = 0; caster.rPenTimer = 10.0;
-        clearInterruptibleStates(opp); opp.airborneTimer = Math.max(opp.airborneTimer, 1.05);
-        const behindAng = Math.atan2(opp.y - caster.y, opp.x - caster.x);
-        caster.x = opp.x + Math.cos(behindAng) * 38; caster.y = opp.y + Math.sin(behindAng) * 38;
+        clearInterruptibleStates(rTgt); rTgt.airborneTimer = Math.max(rTgt.airborneTimer, 1.05);
+        const behindAng = Math.atan2(rTgt.y - caster.y, rTgt.x - caster.x);
+        caster.x = rTgt.x + Math.cos(behindAng) * 38; caster.y = rTgt.y + Math.sin(behindAng) * 38;
         resolveArenaCollisions(caster, true);
         caster.facing = behindAng + Math.PI;
-        caster.ultAnim = { t: 0, dur: 0.92, target: opp, dmgDone: false, slashCount: 0 };
+        caster.ultAnim = { t: 0, dur: 0.92, target: rTgt, dmgDone: false, slashCount: 0 };
         addFloatText(caster.x, caster.y - 24, 'SORYE GE TON!', '#ffe082', 17);
         SFX.yasuoUlt(); triggerShake(5, 0.35);
         return true;
@@ -4439,14 +5511,26 @@
       if (slot === 'E') {
         if (caster.mana < 45) { addFloatText(caster.x, caster.y, 'Không đủ Năng Lượng!', '#60a5fa', 12); return false; }
         let tgt = null, bestSc = Infinity;
-        const champMax = (opp.alive && opp.challengedTimer > 0) ? 450 : 270;
-        if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= champMax) {
-          tgt = opp; bestSc = dist(tx, ty, opp.x, opp.y) - 12;
+        for (const ec of getEnemyChampions(caster.team)) {
+          const champMax = (ec && ec.alive && ec.challengedTimer > 0) ? 450 : 270;
+          if (ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && dist(caster.x, caster.y, ec.x, ec.y) <= champMax) {
+            const sc = dist(tx, ty, ec.x, ec.y) - 12;
+            if (sc < bestSc) { tgt = ec; bestSc = sc; }
+          }
         }
         for (const m of state.minions) {
           if (m.alive && m.team !== caster.team && dist(caster.x, caster.y, m.x, m.y) <= 270) {
             const sc = dist(tx, ty, m.x, m.y);
             if (sc < bestSc) { bestSc = sc; tgt = m; }
+          }
+        }
+        if (state.gameMode === '5v5') {
+          for (const nm of state.neutralMonsters) {
+            const nmMax = (nm.challengedTimer > 0) ? 450 : 270;
+            if (nm.alive && nm.untargetableTimer <= 0 && dist(caster.x, caster.y, nm.x, nm.y) <= nmMax) {
+              const sc = dist(tx, ty, nm.x, nm.y);
+              if (sc < bestSc) { bestSc = sc; tgt = nm; }
+            }
           }
         }
         if (!tgt) { addFloatText(caster.x, caster.y, 'Ngoài tầm Can Trường!', '#fca5a5', 11.5); return false; }
@@ -4514,14 +5598,24 @@
       if (slot === 'E') {
         const maxRange = 390;
         let best = null, bestScore = Infinity;
-        if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(caster.x, caster.y, opp.x, opp.y) <= maxRange) {
-          best = { kind: 'enemy', x: opp.x, y: opp.y, ref: opp };
-          bestScore = dist(tx, ty, opp.x, opp.y);
+        for (const ec of getEnemyChampions(caster.team)) {
+          if (ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && dist(caster.x, caster.y, ec.x, ec.y) <= maxRange) {
+            const sc = dist(tx, ty, ec.x, ec.y);
+            if (sc < bestScore) { best = { kind: 'enemy', x: ec.x, y: ec.y, ref: ec }; bestScore = sc; }
+          }
         }
         for (const m of state.minions) {
           if (m.alive && dist(caster.x, caster.y, m.x, m.y) <= maxRange) {
             const dc = dist(tx, ty, m.x, m.y);
             if (dc < bestScore) { bestScore = dc; best = { kind: m.team === caster.team ? 'ally' : 'enemy', x: m.x, y: m.y, ref: m }; }
+          }
+        }
+        if (state.gameMode === '5v5') {
+          for (const nm of state.neutralMonsters) {
+            if (nm.alive && nm.untargetableTimer <= 0 && dist(caster.x, caster.y, nm.x, nm.y) <= maxRange) {
+              const dc = dist(tx, ty, nm.x, nm.y);
+              if (dc < bestScore) { bestScore = dc; best = { kind: 'enemy', x: nm.x, y: nm.y, ref: nm }; }
+            }
           }
         }
         for (const d of state.daggers) {
@@ -4563,7 +5657,10 @@
       }
 
       if (slot === 'R') {
-        if (!opp.alive || opp.untargetableTimer > 0 || isUnitStealthed(opp) || dist(caster.x, caster.y, opp.x, opp.y) > 255) {
+        const hasNearEnemy = getEnemyChampions(caster.team).some(
+          ec => ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && dist(caster.x, caster.y, ec.x, ec.y) <= 255
+        );
+        if (!hasNearEnemy) {
           addFloatText(caster.x, caster.y, 'Cần tướng địch trong tầm Bông Sen (255)!', '#fca5a5', 11.5);
           return false;
         }
@@ -4710,7 +5807,7 @@
           const aE = Math.atan2(e.y - caster.y, e.x - caster.x);
           if (dE <= rad + e.r && angleDiff(aE, angle) <= 0.95) {
             let tot = 38 * lm + 0.08 * e.maxHp;
-            if (e.isMinion) tot = Math.min(tot, 140 * lm);
+            if (e.isMinion || e.isNeutral) tot = Math.min(tot, 180 * lm);
             dealDamage(caster, e, tot * 0.5, 'phys', false, false);
             if (e.alive) dealDamage(caster, e, tot * 0.5, 'magic', false, false);
             spawnParticles(e.x, e.y - 12, e.isChamp ? 14 : 6, '#f43f5e', 140, 0.30, 3.4);
@@ -4883,12 +5980,14 @@
           addFloatText(tgt.x, tgt.y - 22, 'MIỄN NHIỄM!', '#fde047', 14);
         } else {
           clearInterruptibleStates(tgt);
-          tgt.tauntTimer = Math.max(tgt.tauntTimer, 1.65);
+          tgt.tauntTimer = Math.max(tgt.tauntTimer || 0, 1.65);
           tgt.tauntTarget = caster;
           if (tgt.isChamp) {
             tgt.moveTarget = null;
             tgt.attackTarget = caster;
             caster.specialStat++;
+          } else if (tgt.isNeutral) {
+            tgt.attackTarget = caster;
           } else {
             tgt.target = caster;
           }
@@ -5412,10 +6511,12 @@
           caster.cds.E = caster.maxCds.E;
           const kAng = Math.atan2(tgt.y - caster.y, tgt.x - caster.x);
           caster.facing = kAng;
-          const eDmg = 85 * lm + Math.min(tgt.isMinion ? 140 : 280, tgt.maxHp * 0.12);
+          const eDmg = 85 * lm + Math.min((tgt.isMinion || tgt.isNeutral) ? 180 : 280, tgt.maxHp * 0.12);
           dealDamage(caster, tgt, eDmg, 'magic', false, false);
           if (tgt.alive && !tgt.isTurret) {
-            if (tgt.isChamp && tgt.id === 'olaf' && tgt.rBuffTimer > 0) {
+            if (tgt.isNeutral && tgt.boss) {
+              addFloatText(tgt.x, tgt.y - 22, 'MIỄN ĐẨY LÙI!', '#fde047', 13.5);
+            } else if (tgt.isChamp && tgt.id === 'olaf' && tgt.rBuffTimer > 0) {
               addFloatText(tgt.x, tgt.y - 22, 'MIỄN NHIỄM!', '#fde047', 14);
             } else {
               const minY = state.gameMode === '1v1' ? 140 : 40;
@@ -5445,6 +6546,11 @@
     if ((attacker.id === 'rammus' && attacker.rammusQTimer > 0) || attacker.lucianR || attacker.fearTimer > 0 || attacker.blitzGrab) return;
     const stats = getEffectiveStats(attacker);
     attacker.aaCd = 1.0 / stats.as;
+    const atkPlugin = CHAMPIONS[attacker.id];
+    if (atkPlugin && typeof atkPlugin.onBasicAttack === 'function') {
+      const handled = atkPlugin.onBasicAttack(attacker, target, stats, champApi);
+      if (handled) return;
+    }
 
     if (attacker.id === 'ezreal') {
       attacker.aaAnim = 0.20;
@@ -5544,6 +6650,43 @@
         r: 8.5, distLeft: 420, raw: rawJ, isProc, isCrit: false, spin: attacker.facing
       });
       SFX.jayceAuto();
+      return;
+    }
+
+    if (!BUILTIN_MELEE_IDS.has(attacker.id) && getEffectiveAttackRange(attacker) >= 130) {
+      attacker.aaAnim = 0.20;
+      attacker.aaSwingDir *= -1;
+      attacker.facing = Math.atan2(target.y - attacker.y, target.x - attacker.x);
+      const canCritP = !target.isTurret;
+      const isCritP = canCritP && (Math.random() < attacker.critChance);
+      if (isCritP && target.isChamp) attacker.critsLanded++;
+      const rawP = stats.ad * (isCritP ? attacker.critMult : 1.0);
+      const aaSpd = (atkPlugin && Number.isFinite(atkPlugin.autoSpeed)) ? atkPlugin.autoSpeed : 800;
+      const ownAaKey = `${attacker.id}AA`;
+      const renderType = CHAMP_PROJECTILES[ownAaKey]
+        ? ownAaKey
+        : ((atkPlugin && atkPlugin.autoProjType && CHAMP_PROJECTILES[atkPlugin.autoProjType]) ? atkPlugin.autoProjType : null);
+      state.projectiles.push({
+        type: 'pluginAuto',
+        renderType,
+        color: (atkPlugin && atkPlugin.autoColor) || '#60a5fa',
+        speed: aaSpd,
+        owner: attacker,
+        target,
+        x: attacker.x + Math.cos(attacker.facing) * 18,
+        y: attacker.y - 16 + Math.sin(attacker.facing) * 18,
+        prevX: attacker.x, prevY: attacker.y - 16,
+        vx: Math.cos(attacker.facing) * aaSpd,
+        vy: Math.sin(attacker.facing) * aaSpd,
+        r: 8.5,
+        distLeft: Math.max(420, getEffectiveAttackRange(attacker) * 2.2),
+        raw: rawP,
+        isCrit: isCritP,
+        spin: attacker.facing,
+        angle: attacker.facing
+      });
+      if (typeof SFX[ownAaKey] === 'function') SFX[ownAaKey]();
+      else SFX.ezAuto();
       return;
     }
 
@@ -5804,6 +6947,10 @@
       }
     }
 
+    if (atkPlugin && typeof atkPlugin.onBasicAttackHit === 'function') {
+      atkPlugin.onBasicAttackHit(attacker, target, raw, isCrit, champApi);
+    }
+
     const fxType = attacker.id === 'yone' ? (isAzakana ? 'yoneAzakana' : 'yoneSteel')
       : ({ yasuo: 'katana', riven: 'rivenSlash', masteryi: 'yiSlash', olaf: 'axeSlash', zed: 'zedClaw', katarina: 'zedClaw', naafiri: 'zedClaw', trundle: 'iceClub', blitzcrank: 'iceClub', jayce: 'iceClub', leesin: 'leeStrike', rammus: 'leeStrike', locke: 'yoneSteel', shyvana: 'axeSlash', jax: 'jaxLamp' }[attacker.id] || 'spearHit');
     state.slashFx.push({
@@ -5835,6 +6982,7 @@
     else if (attacker.id === 'jarvaniv') j4Proc ? SFX.j4Lance() : SFX.slash(false);
     else if (attacker.id === 'xinzhao') xzQ3 ? SFX.spearThrust() : SFX.slash(false);
     else if (attacker.id === 'zed' || attacker.id === 'katarina') SFX.slash(false);
+    else if (typeof SFX[`${attacker.id}AA`] === 'function') SFX[`${attacker.id}AA`]();
     else isCrit ? SFX.crit() : SFX.slash(false);
   }
 
@@ -5880,12 +7028,15 @@
       if (bestMelee) { tur.target = bestMelee; tur.heatStacks = 0; }
       else if (bestCaster) { tur.target = bestCaster; tur.heatStacks = 0; }
       else {
-        const opp = tur.team === 'blue' ? state.fighters.red : state.fighters.blue;
-        if (opp && opp.alive && opp.untargetableTimer <= 0 && dist(tur.x, tur.y, opp.x, opp.y) <= tur.range + opp.r) {
-          tur.target = opp;
-        } else {
-          tur.heatStacks = 0;
+        let bestOpp = null, bestOppD = Infinity;
+        for (const opp of getEnemyChampions(tur.team)) {
+          if (opp && opp.alive && opp.untargetableTimer <= 0) {
+            const do_ = dist(tur.x, tur.y, opp.x, opp.y);
+            if (do_ <= tur.range + opp.r && do_ < bestOppD) { bestOppD = do_; bestOpp = opp; }
+          }
         }
+        if (bestOpp) tur.target = bestOpp;
+        else tur.heatStacks = 0;
       }
     }
 
@@ -5904,7 +7055,7 @@
         vx: 0, vy: 0, r: 12, distLeft: 650, raw: rawDmg, spin: 0
       });
       spawnParticles(tur.x, tur.y - 68, 8, tur.team === 'blue' ? '#7dd3fc' : '#fca5a5', 90, 0.25, 3.2);
-      SFX.turretShot();
+      withFeedback(isPlayerRelated(tur.target), () => SFX.turretShot());
     }
   }
 
@@ -6049,8 +7200,14 @@
             }
           }
         }
-        const opp = m.team === 'blue' ? state.fighters.red : state.fighters.blue;
-        if (!best && opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(m.x, m.y, opp.x, opp.y) <= 170) best = opp;
+        if (!best) {
+          let bestOppD = 170;
+          for (const opp of getEnemyChampions(m.team)) {
+            if (!opp || !opp.alive || opp.untargetableTimer > 0 || isUnitStealthed(opp)) continue;
+            const do_ = dist(m.x, m.y, opp.x, opp.y);
+            if (do_ <= bestOppD) { bestOppD = do_; best = opp; }
+          }
+        }
         m.target = best;
       }
 
@@ -6158,14 +7315,182 @@
     }
   }
 
+  function isAiBusyAnimating(ai) {
+    return !!(ai.ultAnim || ai.rDash || ai.eDash || ai.qDash || ai.wDash || ai.kickSlide || ai.rWindup || ai.j4EqDash || ai.j4RJump || ai.jaxQDash || ai.yiAlpha || ai.vayneQDash || ai.condemnSlide || ai.yoneQ3Dash || ai.yoneEDash || ai.yoneESnap || ai.yoneRWindup || ai.rivenQDash || ai.rivenEDash || ai.rammusRJump || ai.lbWDash || ai.lockeEDash || ai.shyRJump || ai.lucianEDash || ai.blitzGrab || ai.blitzQCastLock > 0 || ai.naafiriEDash || ai.naafiriRWindup || ai.naafiriRDash || ai.jayceQJump || isPluginDashing(ai));
+  }
+
+  function tryRetreatMobility(ai, retreatAng, blueTur, blueTurRange, takingTurretAggro) {
+    if (ai.id === 'yone' && ai.yoneBody && ai.yoneBody.age >= 0.45 && (!blueTur || dist(ai.yoneBody.x, ai.yoneBody.y, blueTur.x, blueTur.y) > blueTurRange + 15)) {
+      castAbility(ai, 'E', ai.x, ai.y);
+      return true;
+    }
+    if (ai.id === 'vayne' && ai.cds.Q <= 0 && ai.mana >= 30) {
+      castAbility(ai, 'Q', ai.x + Math.cos(retreatAng) * 140, ai.y + Math.sin(retreatAng) * 140);
+      return true;
+    }
+    if (ai.id === 'riven' && ai.cds.E <= 0) {
+      castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 160, ai.y + Math.sin(retreatAng) * 160);
+      return true;
+    }
+    if (ai.id === 'jax' && ai.cds.Q <= 0 && ai.mana >= 55) {
+      castAbility(ai, 'Q', ai.x + Math.cos(retreatAng) * 240, ai.y + Math.sin(retreatAng) * 240);
+      return true;
+    }
+    if (ai.id === 'leesin' && ai.cds.W <= 0 && ai.energy >= 50) {
+      castAbility(ai, 'W', ai.x + Math.cos(retreatAng) * 230, ai.y + Math.sin(retreatAng) * 230);
+      return true;
+    }
+    if (ai.id === 'ezreal' && ai.cds.E <= 0 && ai.mana >= 70) {
+      castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 200, ai.y + Math.sin(retreatAng) * 200);
+      return true;
+    }
+    if (ai.id === 'jarvaniv' && ai.cds.E <= 0 && ai.cds.Q <= 0 && ai.mana >= 100) {
+      const fx = ai.x + Math.cos(retreatAng) * 250, fy = ai.y + Math.sin(retreatAng) * 250;
+      castAbility(ai, 'E', fx, fy);
+      castAbility(ai, 'Q', fx, fy);
+      return true;
+    }
+    if (ai.id === 'leblanc' && ai.lbWPad && ai.lbWRecastCd <= 0 && (!blueTur || dist(ai.lbWPad.x, ai.lbWPad.y, blueTur.x, blueTur.y) > blueTurRange + 15)) {
+      castAbility(ai, 'W', ai.x, ai.y);
+      return true;
+    }
+    if (ai.id === 'leblanc' && ai.cds.W <= 0 && ai.mana >= 55 && ai.rootTimer <= 0) {
+      castAbility(ai, 'W', ai.x + Math.cos(retreatAng) * 220, ai.y + Math.sin(retreatAng) * 220);
+      return true;
+    }
+    if (ai.id === 'rammus' && ai.cds.Q <= 0 && ai.mana >= 40 && ai.rammusQTimer <= 0) {
+      castAbility(ai, 'Q', ai.x + Math.cos(retreatAng) * 180, ai.y + Math.sin(retreatAng) * 180);
+    }
+    if (ai.id === 'lucian' && ai.cds.E <= 0 && ai.mana >= 35 && ai.rootTimer <= 0) {
+      castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 170, ai.y + Math.sin(retreatAng) * 170);
+    }
+    if (ai.id === 'locke' && ai.cds.E <= 0 && ai.mana >= 45 && ai.rootTimer <= 0) {
+      castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 240, ai.y + Math.sin(retreatAng) * 240);
+    }
+    if (ai.id === 'shyvana' && ai.cds.W <= 0 && ai.shyWTimer <= 0) {
+      castAbility(ai, 'W', ai.x, ai.y);
+    }
+    if (ai.id === 'blitzcrank' && ai.cds.W <= 0 && ai.mana >= 60 && ai.blitzWTimer <= 0) {
+      castAbility(ai, 'W', ai.x, ai.y);
+    }
+    if (ai.id === 'naafiri' && ai.cds.W <= 0 && ai.mana >= 60 && takingTurretAggro) {
+      castAbility(ai, 'W', ai.x, ai.y);
+      return true;
+    }
+    if (ai.id === 'naafiri' && ai.cds.E <= 0 && ai.mana >= 45 && ai.rootTimer <= 0) {
+      castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 230, ai.y + Math.sin(retreatAng) * 230);
+      return true;
+    }
+    if (ai.id === 'jayce' && ai.jayceForm === 'cannon' && ai.cds.E <= 0 && ai.mana >= 50) {
+      castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 60, ai.y + Math.sin(retreatAng) * 60);
+    }
+    return false;
+  }
+
+  function getAiEngageRange(ai) {
+    const aiPluginDef = CHAMPIONS[ai.id];
+    const defaultEngageRange = (getEffectiveAttackRange(ai) >= 130) ? 430 : 330;
+    return (aiPluginDef && Number.isFinite(aiPluginDef.aiEngageRange))
+      ? aiPluginDef.aiEngageRange
+      : (ai.id === 'ezreal' ? 450 : ((ai.id === 'vayne' || ai.id === 'leblanc' || ai.id === 'lucian' || ai.id === 'blitzcrank' || ai.id === 'locke' || ai.id === 'naafiri' || (ai.id === 'jayce' && ai.jayceForm === 'cannon')) ? 430 : defaultEngageRange));
+  }
+
+  function runTurretPushAbilities(ai, enTur, distToTur, strafeSign) {
+    if (distToTur >= 230) return;
+    if (ai.id === 'masteryi' && ai.cds.R <= 0 && ai.mana >= 80 && enTur.hp < 1100 && distToTur < 135) castAbility(ai, 'R', enTur.x, enTur.y);
+    if (ai.id === 'ezreal' && ai.cds.W <= 0 && ai.mana >= 80) castAbility(ai, 'W', enTur.x, enTur.y);
+    if (ai.id === 'jax' && ai.cds.W <= 0 && ai.mana >= 50 && distToTur < 140) castAbility(ai, 'W', enTur.x, enTur.y);
+    if (ai.id === 'jarvaniv' && ai.cds.E <= 0 && ai.mana >= 120 && distToTur < 155) castAbility(ai, 'E', ai.x, ai.y);
+    if (ai.id === 'trundle' && ai.cds.W <= 0 && ai.mana >= 40 && distToTur < 135) castAbility(ai, 'W', ai.x, ai.y);
+    if (ai.id === 'trundle' && ai.cds.Q <= 0 && ai.mana >= 20 && distToTur < 135) castAbility(ai, 'Q', enTur.x, enTur.y);
+    if (ai.id === 'olaf' && ai.cds.W <= 0 && distToTur < 135) castAbility(ai, 'W', enTur.x, enTur.y);
+    if (ai.id === 'xinzhao' && ai.cds.Q <= 0 && ai.mana >= 30 && distToTur < 135) castAbility(ai, 'Q', enTur.x, enTur.y);
+    if (ai.id === 'leesin' && ai.flurryStacks === 0 && ai.cds.E <= 0 && ai.energy >= 90 && distToTur < 135) castAbility(ai, 'E', enTur.x, enTur.y);
+    if (ai.id === 'vayne' && ai.cds.Q <= 0 && ai.mana >= 60 && distToTur < 185) {
+      const sa = Math.atan2(enTur.y - ai.y, enTur.x - ai.x) + 1.2 * strafeSign;
+      castAbility(ai, 'Q', ai.x + Math.cos(sa) * 80, ai.y + Math.sin(sa) * 80);
+    }
+    if (ai.id === 'yone' && ai.cds.Q <= 0 && ai.yoneQStacks < 2 && distToTur < 140) castAbility(ai, 'Q', enTur.x, enTur.y);
+    if (ai.id === 'riven' && ai.cds.Q <= 0 && ai.rivenPStacks === 0 && distToTur < 135) castAbility(ai, 'Q', enTur.x, enTur.y);
+  }
+
+  function runFarmAbilities(ai, tgt, nearD, strafeSign) {
+    if (!tgt) return;
+    if (ai.id === 'masteryi' && ai.cds.E <= 0 && nearD < 130 && tgt.isNeutral) castAbility(ai, 'E', tgt.x, tgt.y);
+    if (ai.id === 'masteryi' && ai.cds.Q <= 0 && ai.mana >= 75 && nearD < 240 && tgt.isNeutral) castAbility(ai, 'Q', tgt.x, tgt.y);
+    if (ai.id === 'lucian' && ai.cds.Q <= 0 && ai.mana >= 120 && nearD < 275 && !ai.lucianR) {
+      castAbility(ai, 'Q', tgt.x, tgt.y);
+    } else if (ai.id === 'naafiri' && (ai.naafiriQWindow > 0 || (ai.cds.Q <= 0 && ai.mana >= 100)) && nearD < 380) {
+      castAbility(ai, 'Q', tgt.x, tgt.y);
+    } else if (ai.id === 'jayce' && ai.jayceForm === 'cannon' && ai.cds.Q <= 0 && ai.mana >= 110 && nearD < 410) {
+      castAbility(ai, 'Q', tgt.x, tgt.y);
+    } else if (ai.id === 'shyvana' && ai.cds.E <= 0 && nearD < 360) {
+      castAbility(ai, 'E', tgt.x, tgt.y);
+    } else if (ai.id === 'ezreal' && ai.cds.Q <= 0 && ai.mana >= 95 && nearD < 440) {
+      castAbility(ai, 'Q', tgt.x, tgt.y);
+    } else if (ai.id === 'leblanc' && ai.cds.Q <= 0 && ai.mana >= 110 && nearD < 340) {
+      castAbility(ai, 'Q', tgt.x, tgt.y);
+    } else if (ai.id === 'vayne' && ai.cds.Q <= 0 && ai.mana >= 120 && nearD < 185) {
+      const sa = Math.atan2(tgt.y - ai.y, tgt.x - ai.x) + 1.2 * strafeSign;
+      castAbility(ai, 'Q', ai.x + Math.cos(sa) * 75, ai.y + Math.sin(sa) * 75);
+    } else if (nearD < 155) {
+      if (ai.id === 'jax' && ai.cds.W <= 0 && ai.mana >= 90 && nearD < 110) castAbility(ai, 'W', tgt.x, tgt.y);
+      if (ai.id === 'jarvaniv' && ai.cds.Q <= 0 && ai.mana >= 120 && nearD < 220) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'yasuo' && ai.cds.Q <= 0) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'zed' && ai.cds.E <= 0 && ai.energy >= 80 && nearD < 110) castAbility(ai, 'E', tgt.x, tgt.y);
+      if (ai.id === 'leesin' && ai.cds.E <= 0 && ai.energy >= 100 && nearD < 140) castAbility(ai, 'E', tgt.x, tgt.y);
+      if (ai.id === 'olaf' && ai.cds.Q <= 0 && nearD < 260) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'trundle' && ai.cds.Q <= 0 && ai.mana >= 80 && nearD < 100) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'xinzhao' && ai.cds.W <= 0 && ai.mana >= 120 && nearD < 220) castAbility(ai, 'W', tgt.x, tgt.y);
+      if (ai.id === 'katarina' && ai.cds.Q <= 0 && nearD < 320) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'yone' && ai.cds.Q <= 0 && nearD < 165) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'yone' && ai.cds.W <= 0 && nearD < 180) castAbility(ai, 'W', tgt.x, tgt.y);
+      if (ai.id === 'riven' && ai.cds.Q <= 0 && nearD < 130) castAbility(ai, 'Q', tgt.x, tgt.y);
+      if (ai.id === 'rammus' && ai.cds.W <= 0 && ai.mana >= 60 && tgt.isNeutral && nearD < 130) castAbility(ai, 'W', ai.x, ai.y);
+    }
+  }
+
   function updateAI(dt) {
     if (isPvPMode()) return;
+    if (state.gameMode === '5v5' && window.GameAI5v5) {
+      if (!state.aiEnabled) {
+        for (const ch of getAllChampions()) {
+          if (ch && !ch.isPlayerControlled) { ch.moveTarget = null; ch.attackTarget = null; }
+        }
+        return;
+      }
+      withFeedback(false, () => {
+        window.GameAI5v5.updateAll(dt, {
+          state,
+          worldW: W,
+          worldH: H,
+          riftScale: RIFT_SCALE,
+          getAllChampions,
+          getTeamChampions,
+          getEnemyChampions,
+          getPlayer,
+          getAllTurrets,
+          getTeamFountain,
+          getMinionPath,
+          isUnitStealthed,
+          castAbility,
+          isBusyAnimating: isAiBusyAnimating,
+          tryRetreatMobility,
+          getEngageRange: getAiEngageRange,
+          runTurretPushAbilities,
+          runFarmAbilities,
+          runChampionMicroCombat
+        });
+      });
+      return;
+    }
+
     const ai = state.fighters.red;
     const pl = state.fighters.blue;
     if (!state.aiEnabled) { ai.moveTarget = null; ai.attackTarget = null; return; }
     if (!ai.alive || state.roundOver) return;
     if ((ai.airborneTimer > 0 || ai.stunTimer > 0 || ai.tauntTimer > 0 || ai.fearTimer > 0) && !(ai.id === 'olaf' && ai.cds.R <= 0)) return;
-    if (ai.ultAnim || ai.rDash || ai.eDash || ai.qDash || ai.wDash || ai.kickSlide || ai.rWindup || ai.j4EqDash || ai.j4RJump || ai.jaxQDash || ai.yiAlpha || ai.vayneQDash || ai.condemnSlide || ai.yoneQ3Dash || ai.yoneEDash || ai.yoneESnap || ai.yoneRWindup || ai.rivenQDash || ai.rivenEDash || ai.rammusRJump || ai.lbWDash || ai.lockeEDash || ai.shyRJump || ai.lucianEDash || ai.blitzGrab || ai.blitzQCastLock > 0 || ai.naafiriEDash || ai.naafiriRWindup || ai.naafiriRDash || ai.jayceQJump) return;
+    if (isAiBusyAnimating(ai)) return;
 
     const diffScale = [0.68, 1.0, 1.25][state.difficulty];
     aiThinkTimer -= dt;
@@ -6174,11 +7499,12 @@
     if (Math.random() < 0.22) aiStrafeSign *= -1;
 
     const blueTur = getAlliedTurret('blue');
+    const blueTurRange = (blueTur && blueTur.range) ? blueTur.range : TURRET_RANGE;
     const distToBlueTur = blueTur.alive ? dist(ai.x, ai.y, blueTur.x, blueTur.y) : 9999;
-    const redMinionsUnderBlue = state.minions.some(m => m.alive && m.team === 'red' && dist(m.x, m.y, blueTur.x, blueTur.y) <= TURRET_RANGE + 10);
+    const redMinionsUnderBlue = state.minions.some(m => m.alive && m.team === 'red' && dist(m.x, m.y, blueTur.x, blueTur.y) <= blueTurRange + 10);
     const takingTurretAggro = blueTur.alive && blueTur.target === ai;
 
-    if (takingTurretAggro || (distToBlueTur <= TURRET_RANGE + 22 && !redMinionsUnderBlue && blueTur.hp > 160)) {
+    if (takingTurretAggro || (distToBlueTur <= blueTurRange + 22 && !redMinionsUnderBlue && blueTur.hp > 160)) {
       const retreatAng = Math.atan2(RED_SPAWN.y - ai.y, RED_SPAWN.x - ai.x);
       if (takingTurretAggro && ai.hp < ai.maxHp * 0.35) {
         for (const sl of ['D', 'F']) {
@@ -6188,70 +7514,7 @@
           }
         }
       }
-      if (ai.id === 'yone' && ai.yoneBody && ai.yoneBody.age >= 0.45 && dist(ai.yoneBody.x, ai.yoneBody.y, blueTur.x, blueTur.y) > TURRET_RANGE + 15) {
-        castAbility(ai, 'E', ai.x, ai.y);
-        return;
-      }
-      if (ai.id === 'vayne' && ai.cds.Q <= 0 && ai.mana >= 30) {
-        castAbility(ai, 'Q', ai.x + Math.cos(retreatAng) * 140, ai.y + Math.sin(retreatAng) * 140);
-        return;
-      }
-      if (ai.id === 'riven' && ai.cds.E <= 0) {
-        castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 160, ai.y + Math.sin(retreatAng) * 160);
-        return;
-      }
-      if (ai.id === 'jax' && ai.cds.Q <= 0 && ai.mana >= 55) {
-        castAbility(ai, 'Q', ai.x + Math.cos(retreatAng) * 240, ai.y + Math.sin(retreatAng) * 240);
-        return;
-      }
-      if (ai.id === 'leesin' && ai.cds.W <= 0 && ai.energy >= 50) {
-        castAbility(ai, 'W', ai.x + Math.cos(retreatAng) * 230, ai.y + Math.sin(retreatAng) * 230);
-        return;
-      }
-      if (ai.id === 'ezreal' && ai.cds.E <= 0 && ai.mana >= 70) {
-        castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 200, ai.y + Math.sin(retreatAng) * 200);
-        return;
-      }
-      if (ai.id === 'jarvaniv' && ai.cds.E <= 0 && ai.cds.Q <= 0 && ai.mana >= 100) {
-        const fx = ai.x + Math.cos(retreatAng) * 250, fy = ai.y + Math.sin(retreatAng) * 250;
-        castAbility(ai, 'E', fx, fy);
-        castAbility(ai, 'Q', fx, fy);
-        return;
-      }
-      if (ai.id === 'leblanc' && ai.lbWPad && ai.lbWRecastCd <= 0 && dist(ai.lbWPad.x, ai.lbWPad.y, blueTur.x, blueTur.y) > TURRET_RANGE + 15) {
-        castAbility(ai, 'W', ai.x, ai.y);
-        return;
-      }
-      if (ai.id === 'leblanc' && ai.cds.W <= 0 && ai.mana >= 55 && ai.rootTimer <= 0) {
-        castAbility(ai, 'W', ai.x + Math.cos(retreatAng) * 220, ai.y + Math.sin(retreatAng) * 220);
-        return;
-      }
-      if (ai.id === 'rammus' && ai.cds.Q <= 0 && ai.mana >= 40 && ai.rammusQTimer <= 0) {
-        castAbility(ai, 'Q', ai.x + Math.cos(retreatAng) * 180, ai.y + Math.sin(retreatAng) * 180);
-      }
-      if (ai.id === 'lucian' && ai.cds.E <= 0 && ai.mana >= 35 && ai.rootTimer <= 0) {
-        castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 170, ai.y + Math.sin(retreatAng) * 170);
-      }
-      if (ai.id === 'locke' && ai.cds.E <= 0 && ai.mana >= 45 && ai.rootTimer <= 0) {
-        castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 240, ai.y + Math.sin(retreatAng) * 240);
-      }
-      if (ai.id === 'shyvana' && ai.cds.W <= 0 && ai.shyWTimer <= 0) {
-        castAbility(ai, 'W', ai.x, ai.y);
-      }
-      if (ai.id === 'blitzcrank' && ai.cds.W <= 0 && ai.mana >= 60 && ai.blitzWTimer <= 0) {
-        castAbility(ai, 'W', ai.x, ai.y);
-      }
-      if (ai.id === 'naafiri' && ai.cds.W <= 0 && ai.mana >= 60 && takingTurretAggro) {
-        castAbility(ai, 'W', ai.x, ai.y);
-        return;
-      }
-      if (ai.id === 'naafiri' && ai.cds.E <= 0 && ai.mana >= 45 && ai.rootTimer <= 0) {
-        castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 230, ai.y + Math.sin(retreatAng) * 230);
-        return;
-      }
-      if (ai.id === 'jayce' && ai.jayceForm === 'cannon' && ai.cds.E <= 0 && ai.mana >= 50) {
-        castAbility(ai, 'E', ai.x + Math.cos(retreatAng) * 60, ai.y + Math.sin(retreatAng) * 60);
-      }
+      if (tryRetreatMobility(ai, retreatAng, blueTur, blueTurRange, takingTurretAggro)) return;
       ai.moveTarget = { x: ai.x + Math.cos(retreatAng) * 165, y: ai.y + Math.sin(retreatAng) * 165 };
       ai.attackTarget = null; ai.rChannel = null; ai.yiMeditate = null;
       return;
@@ -6265,7 +7528,7 @@
 
     const plAlive = pl.alive && pl.untargetableTimer <= 0 && !isUnitStealthed(pl);
     const dPl = plAlive ? dist(ai.x, ai.y, pl.x, pl.y) : 9999;
-    const plSafeToFight = plAlive && (!blueTur.alive || dist(pl.x, pl.y, blueTur.x, blueTur.y) > TURRET_RANGE + 18 || (redMinionsUnderBlue && pl.hp < 180));
+    const plSafeToFight = plAlive && (!blueTur.alive || dist(pl.x, pl.y, blueTur.x, blueTur.y) > blueTurRange + 18 || (redMinionsUnderBlue && pl.hp < 180));
 
     if (ai.id === 'ezreal' && plAlive && ai.cds.R <= 0 && ai.mana >= 80 && pl.hp < pl.maxHp * 0.36 && dPl > 220 && dPl < 880) {
       castAbility(ai, 'R', pl.x, pl.y);
@@ -6274,27 +7537,11 @@
 
     if (blueTur.alive && redMinionsUnderBlue && (!plAlive || dPl > 210)) {
       ai.attackTarget = blueTur; ai.moveTarget = null; ai.yiMeditate = null;
-      if (distToBlueTur < 230) {
-        if (ai.id === 'masteryi' && ai.cds.R <= 0 && ai.mana >= 80 && blueTur.hp < 1100 && distToBlueTur < 135) castAbility(ai, 'R', blueTur.x, blueTur.y);
-        if (ai.id === 'ezreal' && ai.cds.W <= 0 && ai.mana >= 80) castAbility(ai, 'W', blueTur.x, blueTur.y);
-        if (ai.id === 'jax' && ai.cds.W <= 0 && ai.mana >= 50 && distToBlueTur < 140) castAbility(ai, 'W', blueTur.x, blueTur.y);
-        if (ai.id === 'jarvaniv' && ai.cds.E <= 0 && ai.mana >= 120 && distToBlueTur < 155) castAbility(ai, 'E', ai.x, ai.y);
-        if (ai.id === 'trundle' && ai.cds.W <= 0 && ai.mana >= 40 && distToBlueTur < 135) castAbility(ai, 'W', ai.x, ai.y);
-        if (ai.id === 'trundle' && ai.cds.Q <= 0 && ai.mana >= 20 && distToBlueTur < 135) castAbility(ai, 'Q', blueTur.x, blueTur.y);
-        if (ai.id === 'olaf' && ai.cds.W <= 0 && distToBlueTur < 135) castAbility(ai, 'W', blueTur.x, blueTur.y);
-        if (ai.id === 'xinzhao' && ai.cds.Q <= 0 && ai.mana >= 30 && distToBlueTur < 135) castAbility(ai, 'Q', blueTur.x, blueTur.y);
-        if (ai.id === 'leesin' && ai.flurryStacks === 0 && ai.cds.E <= 0 && ai.energy >= 90 && distToBlueTur < 135) castAbility(ai, 'E', blueTur.x, blueTur.y);
-        if (ai.id === 'vayne' && ai.cds.Q <= 0 && ai.mana >= 60 && distToBlueTur < 185) {
-          const sa = Math.atan2(blueTur.y - ai.y, blueTur.x - ai.x) + 1.2 * aiStrafeSign;
-          castAbility(ai, 'Q', ai.x + Math.cos(sa) * 80, ai.y + Math.sin(sa) * 80);
-        }
-        if (ai.id === 'yone' && ai.cds.Q <= 0 && ai.yoneQStacks < 2 && distToBlueTur < 140) castAbility(ai, 'Q', blueTur.x, blueTur.y);
-        if (ai.id === 'riven' && ai.cds.Q <= 0 && ai.rivenPStacks === 0 && distToBlueTur < 135) castAbility(ai, 'Q', blueTur.x, blueTur.y);
-      }
+      runTurretPushAbilities(ai, blueTur, distToBlueTur, aiStrafeSign);
       return;
     }
 
-    const engageRange = ai.id === 'ezreal' ? 450 : ((ai.id === 'vayne' || ai.id === 'leblanc' || ai.id === 'lucian' || ai.id === 'blitzcrank' || ai.id === 'locke' || ai.id === 'naafiri' || (ai.id === 'jayce' && ai.jayceForm === 'cannon')) ? 430 : 330);
+    const engageRange = getAiEngageRange(ai);
     if (!plSafeToFight || dPl > engageRange) {
       if (ai.id === 'masteryi' && ai.yiMeditate) {
         if (ai.hp < ai.maxHp * 0.85) return;
@@ -6307,42 +7554,14 @@
       let nearMinion = null, nearD = Infinity;
       for (const m of state.minions) {
         if (m.alive && m.team === 'blue') {
-          if (blueTur.alive && dist(m.x, m.y, blueTur.x, blueTur.y) <= TURRET_RANGE + 15 && !redMinionsUnderBlue) continue;
+          if (blueTur.alive && dist(m.x, m.y, blueTur.x, blueTur.y) <= blueTurRange + 15 && !redMinionsUnderBlue) continue;
           const dm = dist(ai.x, ai.y, m.x, m.y);
           if (dm < nearD) { nearD = dm; nearMinion = m; }
         }
       }
       if (nearMinion) {
         ai.attackTarget = nearMinion; ai.moveTarget = null;
-        if (ai.id === 'lucian' && ai.cds.Q <= 0 && ai.mana >= 120 && nearD < 275 && !ai.lucianR) {
-          castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-        } else if (ai.id === 'naafiri' && (ai.naafiriQWindow > 0 || (ai.cds.Q <= 0 && ai.mana >= 100)) && nearD < 380) {
-          castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-        } else if (ai.id === 'jayce' && ai.jayceForm === 'cannon' && ai.cds.Q <= 0 && ai.mana >= 110 && nearD < 410) {
-          castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-        } else if (ai.id === 'shyvana' && ai.cds.E <= 0 && nearD < 360) {
-          castAbility(ai, 'E', nearMinion.x, nearMinion.y);
-        } else if (ai.id === 'ezreal' && ai.cds.Q <= 0 && ai.mana >= 95 && nearD < 440) {
-          castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-        } else if (ai.id === 'leblanc' && ai.cds.Q <= 0 && ai.mana >= 110 && nearD < 340) {
-          castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-        } else if (ai.id === 'vayne' && ai.cds.Q <= 0 && ai.mana >= 120 && nearD < 185) {
-          const sa = Math.atan2(nearMinion.y - ai.y, nearMinion.x - ai.x) + 1.2 * aiStrafeSign;
-          castAbility(ai, 'Q', ai.x + Math.cos(sa) * 75, ai.y + Math.sin(sa) * 75);
-        } else if (nearD < 155) {
-          if (ai.id === 'jax' && ai.cds.W <= 0 && ai.mana >= 90 && nearD < 110) castAbility(ai, 'W', nearMinion.x, nearMinion.y);
-          if (ai.id === 'jarvaniv' && ai.cds.Q <= 0 && ai.mana >= 120 && nearD < 220) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-          if (ai.id === 'yasuo' && ai.cds.Q <= 0) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-          if (ai.id === 'zed' && ai.cds.E <= 0 && ai.energy >= 80 && nearD < 110) castAbility(ai, 'E', nearMinion.x, nearMinion.y);
-          if (ai.id === 'leesin' && ai.cds.E <= 0 && ai.energy >= 100 && nearD < 140) castAbility(ai, 'E', nearMinion.x, nearMinion.y);
-          if (ai.id === 'olaf' && ai.cds.Q <= 0 && nearD < 260) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-          if (ai.id === 'trundle' && ai.cds.Q <= 0 && ai.mana >= 80 && nearD < 100) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-          if (ai.id === 'xinzhao' && ai.cds.W <= 0 && ai.mana >= 120 && nearD < 220) castAbility(ai, 'W', nearMinion.x, nearMinion.y);
-          if (ai.id === 'katarina' && ai.cds.Q <= 0 && nearD < 320) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-          if (ai.id === 'yone' && ai.cds.Q <= 0 && nearD < 165) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-          if (ai.id === 'yone' && ai.cds.W <= 0 && nearD < 180) castAbility(ai, 'W', nearMinion.x, nearMinion.y);
-          if (ai.id === 'riven' && ai.cds.Q <= 0 && nearD < 130) castAbility(ai, 'Q', nearMinion.x, nearMinion.y);
-        }
+        runFarmAbilities(ai, nearMinion, nearD, aiStrafeSign);
       } else {
         ai.moveTarget = { x: LANE_MID.x + 65, y: LANE_MID.y - 25 }; ai.attackTarget = null;
       }
@@ -6351,7 +7570,12 @@
 
     const d = dPl;
     const angToPl = Math.atan2(pl.y - ai.y, pl.x - ai.x);
+    runChampionMicroCombat(ai, pl, d, angToPl, diffScale, aiStrafeSign, dt);
+  }
 
+  function runChampionMicroCombat(ai, pl, d, angToPl, diffScale, aiStrafeSign, dt) {
+    const blueTur = getEnemyTurret(ai.team);
+    const blueTurRange = (blueTur && blueTur.range) ? blueTur.range : TURRET_RANGE;
     tryAiSummonerSpells(ai, pl, d);
 
     // ----- MASTER YI AI FSM -----
@@ -6556,7 +7780,7 @@
         }
         castAbility(ai, 'Q', leadX, leadY);
       }
-      const axe = state.axesOnGround.find(a => a.owner === ai && (!blueTur.alive || dist(a.x, a.y, blueTur.x, blueTur.y) > TURRET_RANGE + 15));
+      const axe = state.axesOnGround.find(a => a.owner === ai && (!blueTur.alive || dist(a.x, a.y, blueTur.x, blueTur.y) > blueTurRange + 15));
       if (axe && dist(ai.x, ai.y, axe.x, axe.y) < 185 && pl.hp > 140) { ai.moveTarget = { x: axe.x, y: axe.y }; ai.attackTarget = null; }
       else { ai.attackTarget = pl; ai.moveTarget = null; }
       return;
@@ -6958,13 +8182,50 @@
       }
       return;
     }
+
+    const aiPlugin = CHAMPIONS[ai.id];
+    if (aiPlugin && typeof aiPlugin.updateAI === 'function') {
+      aiPlugin.updateAI(ai, pl, dt, champApi, { d, angToPl, strafeSign: aiStrafeSign, diffScale });
+      return;
+    }
+
+    // Generic plugin fallback AI (ranged kite / melee chase + Q/W/E/R casting)
+    const isRangedAi = getEffectiveAttackRange(ai) >= 130;
+    const canCastSlot = slot => {
+      if (ai.cds[slot] <= 0) return true;
+      return !!(aiPlugin && typeof aiPlugin.canRecast === 'function' && aiPlugin.canRecast(ai, slot, champApi));
+    };
+    const isRecastSlot = slot => !!(aiPlugin && typeof aiPlugin.canRecast === 'function' && aiPlugin.canRecast(ai, slot, champApi));
+    const qRange = isRangedAi ? 430 : 280;
+    const wRange = isRangedAi ? 380 : 210;
+    const eRange = isRangedAi ? 420 : 260;
+    const rRange = isRangedAi ? 460 : 300;
+    if (canCastSlot('E') && d <= eRange) {
+      if (castAbility(ai, 'E', pl.x, pl.y)) return;
+    }
+    if (canCastSlot('Q') && d <= qRange) {
+      if (castAbility(ai, 'Q', pl.x, pl.y)) return;
+    }
+    if (canCastSlot('W') && d <= wRange && (ai.hp < ai.maxHp * 0.85 || d <= 260 || isRecastSlot('W'))) {
+      if (castAbility(ai, 'W', pl.x, pl.y)) return;
+    }
+    if (canCastSlot('R') && d <= rRange && (pl.hp < pl.maxHp * 0.72 || ai.hp < ai.maxHp * 0.55 || isRecastSlot('R'))) {
+      if (castAbility(ai, 'R', pl.x, pl.y)) return;
+    }
+    if (isRangedAi && d < 135 && ai.aaCd > 0.20 && ai.rootTimer <= 0) {
+      const kiteAng = Math.atan2(ai.y - pl.y, ai.x - pl.x) + aiStrafeSign * 0.40;
+      ai.moveTarget = { x: ai.x + Math.cos(kiteAng) * 105, y: ai.y + Math.sin(kiteAng) * 105 };
+      ai.attackTarget = null;
+    } else {
+      ai.attackTarget = pl; ai.moveTarget = null;
+    }
   }
 
   // =========================================================================
   // 11. CORE PHYSICS & SIMULATION LOOP (DELTA-TIME)
   // =========================================================================
   function syncOlafAxeState() {
-    for (const ch of [state.fighters.blue, state.fighters.red]) {
+    for (const ch of getAllChampions()) {
       if (ch && ch.id === 'olaf') {
         ch.axeOut = state.axesOnGround.some(a => a.owner === ch) ||
                     state.projectiles.some(p => p.type === 'axe' && p.owner === ch);
@@ -6973,14 +8234,22 @@
   }
 
   function updateChampion(c, dt) {
+    if (!c) return;
+    withFeedback(isPlayerRelated(c), () => updateChampionInner(c, dt));
+  }
+
+  function updateChampionInner(c, dt) {
     if (!c.alive) {
       if (state.roundOver) return;
       c.respawnTimer -= dt;
       for (const k in c.cds) c.cds[k] = Math.max(0, c.cds[k] - dt);
       for (const k in c.jayceOtherCds) c.jayceOtherCds[k] = Math.max(0, c.jayceOtherCds[k] - dt);
       if (c.respawnTimer <= 0) {
-        const sp = c.team === 'blue' ? BLUE_SPAWN : RED_SPAWN;
-        c.alive = true; c.x = sp.x; c.y = sp.y;
+        const fnt = (state.gameMode === '5v5' && window.GameAI5v5)
+          ? window.GameAI5v5.getFountainSlotPos(c.team, c.role || 'mid', RIFT_SCALE)
+          : getTeamFountain(c.team);
+        c.alive = true; c.x = fnt.tpX !== undefined ? fnt.tpX : fnt.x; c.y = fnt.tpY !== undefined ? fnt.tpY : fnt.y;
+        c.recall = null;
         c.hp = c.maxHp; c.mana = c.maxMana; c.energy = c.maxEnergy;
         c.flow = c.id === 'yasuo' ? 35 : 0;
         c.shield = 0; c.shieldTimer = 0; c.slowTimer = 0; c.exhaustTimer = 0; c.stunTimer = 0; c.tauntTimer = 0; c.tauntTarget = null; c.rootTimer = 0; c.gwTimer = 0; c.armorShredTimer = 0; c.j4ShredTimer = 0;
@@ -7005,6 +8274,11 @@
         c.jayceOtherCds = { Q: 0, W: 0, E: 0 };
         c.jaycePassMs = 0; c.jayceFormProc = 0; c.jayceGateMs = 0;
         c.jayceWCharges = 0; c.jayceWChargeTimer = 0; c.jayceWTimer = 0; c.jayceWTick = 0; c.jayceQJump = null;
+        c.ahriDash = null; c.ahriRUntil = 0; c.ahriRCharges = 0; c.ahriRRecastCd = 0; c.ahriWTimer = 0; c.ahriShots = [];
+        const respPlugin = CHAMPIONS[c.id];
+        if (respPlugin && typeof respPlugin.onRespawn === 'function') {
+          respPlugin.onRespawn(c, champApi);
+        }
         if (c.id === 'jayce') {
           c.maxCds = { ...c.maxCds, Q: 7.0, W: 8.5, E: 11.0 };
           if (c === getPlayer()) drawSkillIcons();
@@ -7022,12 +8296,54 @@
     const lm = lvlMult(c);
 
     const ownSpawn = c.team === 'blue' ? BLUE_SPAWN : RED_SPAWN;
-    if (dist(c.x, c.y, ownSpawn.x, ownSpawn.y) <= 85) {
-      if (c.hp < c.maxHp) c.hp = Math.min(c.maxHp, c.hp + (95 + c.level * 8) * dt);
-      if (c.id === 'trundle' || c.id === 'xinzhao' || c.id === 'ezreal' || c.id === 'jarvaniv' || c.id === 'jax' || c.id === 'masteryi' || c.id === 'vayne' || c.id === 'rammus' || c.id === 'leblanc' || c.id === 'locke' || c.id === 'blitzcrank' || c.id === 'lucian' || c.id === 'naafiri' || c.id === 'jayce') c.mana = Math.min(c.maxMana, c.mana + 55 * dt);
+    const ownFnt = getTeamFountain(c.team);
+    const inFountain = dist(c.x, c.y, ownFnt.x, ownFnt.y) <= ownFnt.r
+      || (state.gameMode === '5v5' && dist(c.x, c.y, ownSpawn.x, ownSpawn.y) <= 135);
+    c.inFountain = inFountain;
+    if (inFountain) {
+      const needHeal = c.hp < c.maxHp || (c.maxMana > 0 && c.mana < c.maxMana);
+      if (c.hp < c.maxHp) {
+        c.hp = Math.min(c.maxHp, c.hp + Math.max(125 + c.level * 12, c.maxHp * 0.20) * dt);
+      }
+      if (c.maxMana > 0) {
+        c.mana = Math.min(c.maxMana, c.mana + Math.max(80, c.maxMana * 0.25) * dt);
+      }
+      if (c.maxEnergy > 0) {
+        c.energy = Math.min(c.maxEnergy, c.energy + Math.max(60, c.maxEnergy * 0.35) * dt);
+      }
+      if (needHeal && Math.random() < 0.35) {
+        spawnParticles(c.x + (Math.random() - 0.5) * 30, c.y - 6, 1, c.team === 'blue' ? '#34d399' : '#fb923c', 55, 0.45, 3.0);
+      }
     }
 
-    for (const k in c.cds) c.cds[k] = Math.max(0, c.cds[k] - dt);
+    for (const k in c.cds) {
+      const cdStep = (c.blueBuffTimer > 0 && (k === 'Q' || k === 'W' || k === 'E' || k === 'R')) ? dt * 1.25 : dt;
+      c.cds[k] = Math.max(0, c.cds[k] - cdStep);
+    }
+    if (c.blueBuffTimer > 0) {
+      c.blueBuffTimer = Math.max(0, c.blueBuffTimer - dt);
+      if (c.maxMana > 0) c.mana = Math.min(c.maxMana, c.mana + 14 * dt);
+      if (c.id === 'zed' || c.id === 'leesin') c.energy = Math.min(c.maxEnergy, c.energy + 18 * dt);
+      if (c.id === 'yasuo') c.flow = Math.min(100, c.flow + 4 * dt);
+    }
+    if (c.redBuffTimer > 0) {
+      c.redBuffTimer = Math.max(0, c.redBuffTimer - dt);
+      if (c.hp < c.maxHp) c.hp = Math.min(c.maxHp, c.hp + c.maxHp * 0.015 * dt);
+    }
+    if (c.redBurnTimer > 0) {
+      c.redBurnTimer -= dt;
+      c.redBurnTick -= dt;
+      if (c.redBurnTick <= 0 && c.alive) {
+        c.redBurnTick = 0.5;
+        const src = c.redBurnSource;
+        const bDmg = 7 + 1.5 * ((src && src.level) || 1);
+        dealDamage(src, c, bDmg, 'true', false, false);
+        spawnParticles(c.x, c.y - 12, 4, '#ef4444', 65, 0.22, 2.5);
+      }
+      if (c.redBurnTimer <= 0) c.redBurnSource = null;
+    }
+    const championPlugin = CHAMPIONS[c.id];
+    if (championPlugin && typeof championPlugin.updateChampion === 'function') championPlugin.updateChampion(c, dt, champApi);
     c.aaCd = Math.max(0, c.aaCd - dt);
     c.aaAnim = Math.max(0, c.aaAnim - dt);
     c.eTargetImmunity = Math.max(0, c.eTargetImmunity - dt);
@@ -7064,6 +8380,9 @@
     c.jaxRBuffTimer = Math.max(0, c.jaxRBuffTimer - dt);
     c.vayneQEmpowered = Math.max(0, c.vayneQEmpowered - dt);
     c.vayneStealthTimer = Math.max(0, c.vayneStealthTimer - dt);
+    c.brushRevealTimer = Math.max(0, (c.brushRevealTimer || 0) - dt);
+    c.dragonBuffTimer = Math.max(0, (c.dragonBuffTimer || 0) - dt);
+    c.roshanBuffTimer = Math.max(0, (c.roshanBuffTimer || 0) - dt);
     c.vayneRTimer = Math.max(0, c.vayneRTimer - dt);
     if (c.silverTimer > 0) {
       c.silverTimer -= dt;
@@ -7354,9 +8673,17 @@
     if (c.id === 'ezreal') c.mana = Math.min(c.maxMana, c.mana + 15 * dt);
     if (c.id === 'trundle' || c.id === 'xinzhao' || c.id === 'jarvaniv' || c.id === 'jax' || c.id === 'masteryi') c.mana = Math.min(c.maxMana, c.mana + 14 * dt);
     if (c.id === 'vayne' || c.id === 'rammus') c.mana = Math.min(c.maxMana, c.mana + 14.5 * dt);
-    if (c.id === 'leblanc') c.mana = Math.min(c.maxMana, c.mana + 16 * dt);
+    if (c.id === 'leblanc' || c.id === 'ahri') c.mana = Math.min(c.maxMana, c.mana + 16 * dt);
     if (c.id === 'locke' || c.id === 'lucian' || c.id === 'naafiri' || c.id === 'jayce') c.mana = Math.min(c.maxMana, c.mana + 15.5 * dt);
     if (c.id === 'blitzcrank') c.mana = Math.min(c.maxMana, c.mana + 16.5 * dt);
+    if (!BUILTIN_CHAMP_IDS.has(c.id)) {
+      const pDef = CHAMPIONS[c.id];
+      const pRes = (pDef && pDef.info && pDef.info.res) || '';
+      if (pDef && Number.isFinite(pDef.energyRegen)) c.energy = Math.min(c.maxEnergy, c.energy + pDef.energyRegen * dt);
+      else if (/NỘI NĂNG/i.test(pRes)) c.energy = Math.min(c.maxEnergy, c.energy + 16 * dt);
+      if (pDef && Number.isFinite(pDef.manaRegen)) c.mana = Math.min(c.maxMana, c.mana + pDef.manaRegen * dt);
+      else if (/NĂNG LƯỢNG/i.test(pRes)) c.mana = Math.min(c.maxMana, c.mana + 15.5 * dt);
+    }
     if (c.id === 'trundle' && c.hp < c.maxHp) healChampion(c, 4.0 * dt, false);
     if (c.ghostTimer > 0 && Math.random() < 0.35) spawnParticles(c.x, c.y - 12, 1, '#60a5fa', 35, 0.3, 3);
     if (c.healMsTimer > 0 && Math.random() < 0.35) spawnParticles(c.x, c.y - 12, 1, '#4ade80', 40, 0.28, 3);
@@ -7910,6 +9237,46 @@
       return;
     }
 
+    if (c.recall) {
+      const rcKeys = c.team === 'blue' ? state.keys : (isNetHost() ? state.remoteKeys : null);
+      if (c.airborneTimer > 0 || c.stunTimer > 0 || c.tauntTimer > 0 || c.fearTimer > 0 || c.silenceTimer > 0
+        || (rcKeys && (rcKeys.ArrowLeft || rcKeys.ArrowRight || rcKeys.ArrowUp || rcKeys.ArrowDown))) {
+        c.recall = null;
+        addFloatText(c.x, c.y - 22, 'NGẮT BIẾN VỀ!', '#fca5a5', 12.5);
+      } else {
+        c.recall.timer -= dt;
+        c.recall.age += dt;
+        if (Math.random() < 0.55) {
+          spawnParticles(c.x + (Math.random() - 0.5) * 34, c.y - 4, 1, Math.random() < 0.5 ? '#38bdf8' : '#fde047', 65, 0.42, 2.8);
+        }
+        if (c.recall.timer <= 0) {
+          const ox = c.x, oy = c.y;
+          c.recall = null;
+          state.slashFx.push({ type: 'recallBlink', x: ox, y: oy, life: 0.45, maxLife: 0.45 });
+          spawnParticles(ox, oy - 12, 20, '#38bdf8', 150, 0.42, 3.8);
+          c.x = ownFnt.tpX;
+          c.y = ownFnt.tpY;
+          resolveArenaCollisions(c, true);
+          c.moveTarget = null;
+          c.attackTarget = null;
+          c.attackMove = false;
+          c.standAttack = false;
+          c.facing = c.team === 'blue' ? -Math.PI * 0.25 : Math.PI * 0.75;
+          c.flashGlow = 0.45;
+          state.slashFx.push({ type: 'recallBlink', x: c.x, y: c.y, life: 0.45, maxLife: 0.45 });
+          spawnParticles(c.x, c.y - 12, 24, '#38bdf8', 165, 0.48, 4.2);
+          spawnParticles(c.x, c.y - 12, 12, '#fde047', 120, 0.40, 3.2);
+          addFloatText(c.x, c.y - 26, 'ĐÃ BIẾN VỀ TẾ ĐÀN!', '#38bdf8', 14.5);
+          SFX.recallDone();
+          if (c === getPlayer() && state.gameMode === '5v5') {
+            camera.x = clamp(c.x - VIEW_W / 2, 0, W - VIEW_W);
+            camera.y = clamp(c.y - VIEW_H / 2, 0, H - VIEW_H);
+          }
+        }
+      }
+      if (c.recall) return;
+    }
+
     if (c.yiMeditate) {
       if (c.airborneTimer > 0 || c.stunTimer > 0) {
         c.yiMeditate = null;
@@ -8137,20 +9504,24 @@
         if (Math.random() < 0.65) spawnParticles(c.x, c.y - 14, 1, '#f43f5e', 140, 0.28, 3.2);
         if (c.rChannel.tickAcc <= 0) {
           c.rChannel.tickAcc += 0.16;
-          if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(c.x, c.y, opp.x, opp.y) <= 255) {
-            const dir = Math.atan2(opp.y - c.y, opp.x - c.x);
+          const katTargets = getEnemyChampions(c.team)
+            .filter(ec => ec && ec.alive && ec.untargetableTimer <= 0 && !isUnitStealthed(ec) && dist(c.x, c.y, ec.x, ec.y) <= 255)
+            .sort((a, b) => dist(c.x, c.y, a.x, a.y) - dist(c.x, c.y, b.x, b.y))
+            .slice(0, 3);
+          for (const kt of katTargets) {
+            const dir = Math.atan2(kt.y - c.y, kt.x - c.x);
             state.projectiles.push({
               type: 'lotusDagger', owner: c,
               x: c.x + Math.cos(dir) * 16, y: c.y + Math.sin(dir) * 16, prevX: c.x, prevY: c.y,
               vx: Math.cos(dir) * 860, vy: Math.sin(dir) * 860,
               r: 14, distLeft: 270, raw: 24 * lm + 0.14 * stats.ad, hit: false, spin: dir
             });
-            SFX.lotusTick();
           }
+          if (katTargets.length > 0) SFX.lotusTick();
         }
         if (c.rChannel.timer <= 0) c.rChannel = null;
       }
-      const rcKeys = c.team === 'blue' ? state.keys : (isNetHost() ? state.remoteKeys : null);
+      const rcKeys = (c === getPlayer()) ? state.keys : (isNetHost() && c === state.fighters.red ? state.remoteKeys : null);
       if (c.rChannel && rcKeys && (rcKeys['ArrowLeft'] || rcKeys['ArrowRight'] || rcKeys['ArrowUp'] || rcKeys['ArrowDown'])) {
         c.rChannel = null;
       }
@@ -8231,7 +9602,7 @@
       c.igniteTimer -= dt; c.igniteTick -= dt;
       if (c.igniteTick <= 0) {
         c.igniteTick = 0.5;
-        dealDamage(opp, c, c.igniteDmgTick, 'true', false, false);
+        dealDamage(c.igniteSource || opp, c, c.igniteDmgTick, 'true', false, false);
         spawnParticles(c.x, c.y - 12, 4, '#fb923c', 55, 0.3, 3);
       }
     }
@@ -8339,6 +9710,8 @@
       return;
     }
 
+    if (isPluginDashing(c)) return;
+
     if (c.airborneTimer > 0 || c.stunTimer > 0) return;
 
     if (c.lucianR) {
@@ -8396,7 +9769,7 @@
     }
 
     let movedDist = 0;
-    const mvKeys = c.team === 'blue' ? state.keys : (isNetHost() ? state.remoteKeys : null);
+    const mvKeys = (c === getPlayer()) ? state.keys : (isNetHost() && c === state.fighters.red ? state.remoteKeys : null);
     if (mvKeys && c.rootTimer <= 0) {
       let kx = 0, ky = 0;
       if (mvKeys['ArrowLeft']) kx -= 1;
@@ -8496,12 +9869,13 @@
 
     if (c.lucianR) c.facing = c.lucianR.angle;
 
-    if (opp.alive) {
-      const sepD = dist(c.x, c.y, opp.x, opp.y);
-      const minSep = c.r + opp.r - 4;
-      if (sepD > 0.1 && sepD < minSep && !opp.dash && !opp.ultAnim && !opp.rDash && !opp.eDash && !opp.qDash && !opp.wDash && !opp.j4EqDash && !opp.j4RJump && !opp.jaxQDash && !opp.yiAlpha && !opp.vayneQDash && !opp.condemnSlide && !opp.yoneQ3Dash && !opp.yoneEDash && !opp.yoneESnap && !opp.yoneRWindup && !opp.rivenQDash && !opp.rivenEDash && !opp.rammusRJump && !opp.lbWDash && !opp.lockeEDash && !opp.shyRJump && !opp.lucianEDash && !opp.naafiriEDash && !opp.naafiriRWindup && !opp.naafiriRDash && !opp.jayceQJump && !opp.blitzGrab && opp.untargetableTimer <= 0) {
+    for (const other of getAllChampions()) {
+      if (!other || other === c || !other.alive) continue;
+      const sepD = dist(c.x, c.y, other.x, other.y);
+      const minSep = c.r + other.r - 4;
+      if (sepD > 0.1 && sepD < minSep && !other.dash && !other.ultAnim && !other.rDash && !other.eDash && !other.qDash && !other.wDash && !other.j4EqDash && !other.j4RJump && !other.jaxQDash && !other.yiAlpha && !other.vayneQDash && !other.condemnSlide && !other.yoneQ3Dash && !other.yoneEDash && !other.yoneESnap && !other.yoneRWindup && !other.rivenQDash && !other.rivenEDash && !other.rammusRJump && !other.lbWDash && !other.lockeEDash && !other.shyRJump && !other.lucianEDash && !other.naafiriEDash && !other.naafiriRWindup && !other.naafiriRDash && !other.jayceQJump && !isPluginDashing(other) && !other.blitzGrab && other.untargetableTimer <= 0) {
         const push = (minSep - sepD) * 0.5;
-        const nx = (c.x - opp.x) / sepD, ny = (c.y - opp.y) / sepD;
+        const nx = (c.x - other.x) / sepD, ny = (c.y - other.y) / sepD;
         c.x += nx * push; c.y += ny * push;
         resolveArenaCollisions(c);
       }
@@ -8534,6 +9908,7 @@
     let dt = Math.min(0.05, rawDt);
     if (state.slowMoTimer > 0) { state.slowMoTimer -= rawDt; dt *= 0.35; }
     if (!state.roundOver) state.matchTime += dt;
+    if (playerHitSfxCd > 0) playerHitSfxCd = Math.max(0, playerHitSfxCd - rawDt);
     if (state.shakeTimer > 0) { state.shakeTimer = Math.max(0, state.shakeTimer - rawDt); if (state.shakeTimer <= 0) state.shakeMag = 0; }
     if (state.banner) { state.banner.timer -= rawDt; if (state.banner.timer <= 0) state.banner = null; }
 
@@ -8591,8 +9966,10 @@
         }
         state.slashFx.push({ type: 'lockeRBoom', x: z.x, y: z.y, radius: z.r, life: 0.42, maxLife: 0.42 });
         spawnParticles(z.x, z.y - 10, 32, '#cbd5e1', 210, 0.50, 4.4);
-        triggerShake(8.0, 0.26);
-        SFX.lockeR();
+        withFeedback(isPlayerRelated(z.owner), () => {
+          triggerShake(8.0, 0.26);
+          SFX.lockeR();
+        });
         state.lockeZones.splice(i, 1);
       }
     }
@@ -8670,7 +10047,7 @@
           if (h.target.isTurret) hDmg *= 0.50;
           dealDamage(h.owner, h.target, hDmg, 'phys', false, false);
           spawnParticles(h.target.x, h.target.y - 10, 4, '#ef4444', 90, 0.20, 2.5);
-          if (Math.random() < 0.38) SFX.naafiriBite();
+          if (Math.random() < 0.38) withFeedback(isPlayerRelated(h.owner) || isPlayerRelated(h.target), () => SFX.naafiriBite());
         }
       } else {
         const formAng = h.owner.facing + Math.PI + Math.sin(h.orbitOffset + state.matchTime * 1.8) * 0.95;
@@ -8698,7 +10075,7 @@
       else {
         dg.life -= dt;
         if (dg.owner.alive && dist(dg.owner.x, dg.owner.y, dg.x, dg.y) <= 58) {
-          triggerKatDaggerSpin(dg.owner, dg);
+          withFeedback(isPlayerRelated(dg.owner), () => triggerKatDaggerSpin(dg.owner, dg));
           state.daggers.splice(i, 1); continue;
         }
       }
@@ -8745,7 +10122,8 @@
           if (hit) {
             const back = Math.atan2(prevY - hit.y, prevX - hit.x);
             s.x = hit.x + Math.cos(back) * 16; s.y = hit.y + Math.sin(back) * 16; s.dashing = false;
-            SFX.block(); spawnParticles(hit.x, hit.y, 12, '#7ef9ff', 120, 0.35, 3.5);
+            withFeedback(isPlayerRelated(s.owner) || isPlayerRelated(w.owner), () => SFX.block());
+            spawnParticles(hit.x, hit.y, 12, '#7ef9ff', 120, 0.35, 3.5);
             addFloatText(hit.x, hit.y, 'CẢN PHÂN THÂN!', '#7ef9ff', 12);
             break;
           }
@@ -8775,7 +10153,7 @@
         }
         state.slashFx.push({ type: 'rammusTremor', x: qk.x, y: qk.y, radius: qk.r, life: 0.28, maxLife: 0.28 });
         spawnParticles(qk.x, qk.y - 6, 12, '#f59e0b', 145, 0.34, 3.4);
-        SFX.rammusTremor();
+        withFeedback(isPlayerRelated(qk.owner), () => SFX.rammusTremor());
         if (qk.pulsesLeft <= 0) state.rammusQuakes.splice(i, 1);
       }
     }
@@ -8803,7 +10181,7 @@
           }
         }
         spawnParticles(tgt.x, tgt.y - 12, 16, ch.isMimic ? '#f472b6' : '#c084fc', 150, 0.36, 3.6);
-        SFX.lbERoot();
+        withFeedback(isPlayerRelated(ch.owner) || isPlayerRelated(tgt), () => SFX.lbERoot());
       }
     }
 
@@ -8824,29 +10202,32 @@
 
     for (let i = state.projectiles.length - 1; i >= 0; i--) {
       const p = state.projectiles[i];
+      feedbackScopeStack.push(isPlayerRelated(p.owner) || isPlayerRelated(p.target));
+      try {
       p.prevX = p.x; p.prevY = p.y;
 
-      const isHoming = p.type === 'turretShot' || p.type === 'minionBolt' || p.type === 'katDagger' || p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'vayneAuto' || p.type === 'vayneE' || p.type === 'lbQ' || p.type === 'lbAuto' || p.type === 'lucianAuto' || p.type === 'jayceAuto';
+      const isHoming = p.type === 'turretShot' || p.type === 'minionBolt' || p.type === 'katDagger' || p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'vayneAuto' || p.type === 'vayneE' || p.type === 'lbQ' || p.type === 'lbAuto' || p.type === 'lucianAuto' || p.type === 'jayceAuto' || p.type === 'pluginAuto';
       if (isHoming) {
         if (!p.target || !p.target.alive) {
           if (p.type === 'katDagger') spawnKatDagger(p.owner, p.x, p.y, p.x, p.y, 0.35);
           state.projectiles.splice(i, 1); continue;
         }
-        if (p.target.untargetableTimer > 0 && (p.type === 'turretShot' || p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'vayneAuto' || p.type === 'vayneE' || p.type === 'lbQ' || p.type === 'lbAuto' || p.type === 'lucianAuto' || p.type === 'jayceAuto')) {
+        if (p.target.untargetableTimer > 0 && (p.type === 'turretShot' || p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'vayneAuto' || p.type === 'vayneE' || p.type === 'lbQ' || p.type === 'lbAuto' || p.type === 'lucianAuto' || p.type === 'jayceAuto' || p.type === 'pluginAuto')) {
           spawnParticles(p.x, p.y, 8, '#fde047', 80, 0.25, 3);
           state.projectiles.splice(i, 1); continue;
         }
         const spd = p.type === 'turretShot' ? 620
-          : (p.type === 'katDagger' ? 660
-            : (p.type === 'vayneE' ? 880
-              : (p.type === 'vayneAuto' ? 820
-                : (p.type === 'jayceAuto' ? 800
-                  : (p.type === 'lucianAuto' ? (p.isSecond ? 860 : 820)
-                    : (p.type === 'lbQ' ? (p.isMimic ? 760 : 700)
-                      : ((p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'lbAuto') ? 780 : 440)))))));
+          : (p.type === 'pluginAuto' ? (p.speed || 800)
+            : (p.type === 'katDagger' ? 660
+              : (p.type === 'vayneE' ? 880
+                : (p.type === 'vayneAuto' ? 820
+                  : (p.type === 'jayceAuto' ? 800
+                    : (p.type === 'lucianAuto' ? (p.isSecond ? 860 : 820)
+                      : (p.type === 'lbQ' ? (p.isMimic ? 760 : 700)
+                        : ((p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'lbAuto') ? 780 : 440))))))));
         const ty = p.target.isChamp ? p.target.y - 16 : (p.target.isTurret ? p.target.y - 30 : p.target.y - 8);
         const a = Math.atan2(ty - p.y, p.target.x - p.x);
-        p.vx = Math.cos(a) * spd; p.vy = Math.sin(a) * spd; p.dir = a; p.spin = a;
+        p.vx = Math.cos(a) * spd; p.vy = Math.sin(a) * spd; p.dir = a; p.spin = a; p.angle = a;
       }
 
       const stepX = p.vx * dt, stepY = p.vy * dt;
@@ -8878,7 +10259,7 @@
           state.shyvanaFires.push({ owner: p.owner, x: p.x, y: p.y + 8, r: 58, life: 3.5, maxLife: 3.5, tickAcc: 0.25 });
         }
       }
-      if (p.type !== 'sonicWave' && p.type !== 'ezQ' && p.type !== 'ezUlt' && p.type !== 'ezAuto' && p.type !== 'ezBolt' && p.type !== 'vayneAuto' && p.type !== 'vayneE' && p.type !== 'yoneQ3Wave' && p.type !== 'rivenWindSlash' && p.type !== 'lbQ' && p.type !== 'lbE' && p.type !== 'lbAuto' && p.type !== 'lockeQ' && p.type !== 'shyE' && p.type !== 'blitzQ' && p.type !== 'lucianW' && p.type !== 'lucianAuto' && p.type !== 'lucianRShot' && p.type !== 'naafiriQ' && p.type !== 'jayceQ' && p.type !== 'jayceAuto') {
+      if (p.type !== 'sonicWave' && p.type !== 'ezQ' && p.type !== 'ezUlt' && p.type !== 'ezAuto' && p.type !== 'ezBolt' && p.type !== 'vayneAuto' && p.type !== 'vayneE' && p.type !== 'yoneQ3Wave' && p.type !== 'rivenWindSlash' && p.type !== 'lbQ' && p.type !== 'lbE' && p.type !== 'lbAuto' && p.type !== 'lockeQ' && p.type !== 'shyE' && p.type !== 'blitzQ' && p.type !== 'lucianW' && p.type !== 'lucianAuto' && p.type !== 'lucianRShot' && p.type !== 'naafiriQ' && p.type !== 'jayceQ' && p.type !== 'jayceAuto' && p.type !== 'pluginAuto') {
         p.spin += dt * ((p.type === 'shuriken' || p.type === 'katDagger') ? 24 : 16);
       }
 
@@ -8913,7 +10294,7 @@
                                                 : (p.type === 'naafiriQ' ? 'CHẶN DAO DARKIN!'
                                                   : (p.type === 'jayceQ' ? 'CHẶN CẦU SẤM!'
                                                     : (p.type === 'jayceAuto' ? 'CHẶN PHÁO!'
-                                                      : ((p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'lbAuto') ? 'CHẶN ĐÒN!'
+                                                      : ((p.type === 'ezAuto' || p.type === 'ezBolt' || p.type === 'lbAuto' || p.type === 'pluginAuto') ? 'CHẶN ĐÒN!'
                                                         : ((p.type === 'katDagger' || p.type === 'lotusDagger') ? 'CHẶN PHI DAO!' : 'CHẶN LỐC!')))))))))))))))))))));
               addFloatText(ix, iy, lbl, '#7ef9ff', 13);
             }
@@ -8939,6 +10320,24 @@
               applyVayneSilverBolt(p.owner, p.target);
               if (p.target.alive && p.target.isChamp && p.target.id === 'rammus') triggerRammusThorns(p.target, p.owner);
             }
+          }
+          state.projectiles.splice(i, 1); continue;
+        }
+      } else if (p.type === 'pluginAuto') {
+        const ty = p.target.isChamp ? p.target.y - 16 : (p.target.isTurret ? p.target.y - 30 : p.target.y - 8);
+        if (dist(p.x, p.y, p.target.x, ty) <= p.target.r + 12) {
+          if (p.target.isChamp && p.target.id === 'jax' && p.target.jaxETimer > 0) {
+            triggerJaxDodge(p.target);
+          } else {
+            dealDamage(p.owner, p.target, p.raw, 'phys', p.isCrit, true);
+            spawnParticles(p.x, p.y, p.isCrit ? 11 : 7, p.color || '#60a5fa', 110, 0.25, 2.8);
+            if (p.owner && p.owner.alive) {
+              const ownerPlugin = CHAMPIONS[p.owner.id];
+              if (ownerPlugin && typeof ownerPlugin.onBasicAttackHit === 'function') {
+                ownerPlugin.onBasicAttackHit(p.owner, p.target, p.raw, p.isCrit, champApi);
+              }
+            }
+            if (p.target.alive && p.target.isChamp && p.target.id === 'rammus') triggerRammusThorns(p.target, p.owner);
           }
           state.projectiles.splice(i, 1); continue;
         }
@@ -9055,7 +10454,9 @@
         if (hitFirst) {
           dealDamage(p.owner, hitFirst, p.dmg, 'magic', false, false);
           if (hitFirst.alive) {
-            if (hitFirst.isChamp && hitFirst.id === 'olaf' && hitFirst.rBuffTimer > 0) {
+            if (hitFirst.isNeutral && hitFirst.boss) {
+              addFloatText(hitFirst.x, hitFirst.y - 22, 'MIỄN ĐẨY LÙI!', '#fde047', 13.5);
+            } else if (hitFirst.isChamp && hitFirst.id === 'olaf' && hitFirst.rBuffTimer > 0) {
               addFloatText(hitFirst.x, hitFirst.y - 22, 'MIỄN NHIỄM!', '#fde047', 14);
             } else {
               const pullAng = Math.atan2(hitFirst.y - p.owner.y, hitFirst.x - p.owner.x);
@@ -9197,7 +10598,9 @@
           dealDamage(p.owner, p.target, p.raw, 'phys', false, false);
           if (p.target.alive) applyVayneSilverBolt(p.owner, p.target);
           if (p.target.alive && !p.target.isTurret) {
-            if (p.target.isChamp && p.target.id === 'olaf' && p.target.rBuffTimer > 0) {
+            if (p.target.isNeutral && p.target.boss) {
+              addFloatText(p.target.x, p.target.y - 22, 'MIỄN ĐẨY LÙI!', '#fde047', 13.5);
+            } else if (p.target.isChamp && p.target.id === 'olaf' && p.target.rBuffTimer > 0) {
               addFloatText(p.target.x, p.target.y - 22, 'MIỄN NHIỄM!', '#fde047', 14);
             } else {
               if (p.target.isChamp) clearInterruptibleStates(p.target);
@@ -9253,11 +10656,20 @@
           state.projectiles.splice(i, 1); continue;
         }
       } else if (p.type === 'ezW') {
-        const opp = getOpponent(p.owner);
         let stuck = null;
-        if (opp && opp.alive && opp.untargetableTimer <= 0 && dist(p.x, p.y, opp.x, opp.y - 12) <= p.r + opp.r) {
-          stuck = opp;
-        } else {
+        for (const opp of getEnemyChampions(p.owner.team)) {
+          if (opp && opp.alive && opp.untargetableTimer <= 0 && dist(p.x, p.y, opp.x, opp.y - 12) <= p.r + opp.r) {
+            stuck = opp; break;
+          }
+        }
+        if (!stuck && state.gameMode === '5v5') {
+          for (const nm of state.neutralMonsters) {
+            if (nm.alive && nm.untargetableTimer <= 0 && (nm.boss || nm.buffType) && dist(p.x, p.y, nm.x, nm.y - 12) <= p.r + nm.r) {
+              stuck = nm; break;
+            }
+          }
+        }
+        if (!stuck) {
           for (const tur of getAllTurrets()) {
             if (tur && tur.alive && tur.team !== p.owner.team && dist(p.x, p.y, tur.x, tur.y - 24) <= p.r + tur.r) {
               stuck = tur; break;
@@ -9333,11 +10745,16 @@
           state.projectiles.splice(i, 1); continue;
         }
       } else if (p.type === 'lotusDagger') {
-        const opp = getOpponent(p.owner);
-        if (opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(p.x, p.y, opp.x, opp.y) <= p.r + opp.r) {
-          const blockedByGuard = opp.id === 'xinzhao' && opp.rGuardTimer > 0 && dist(p.owner.x, p.owner.y, opp.x, opp.y) > 178;
-          dealDamage(p.owner, opp, p.raw, 'magic', false, false);
-          if (!blockedByGuard) { opp.gwTimer = Math.max(opp.gwTimer, 3.0); spawnParticles(opp.x, opp.y - 10, 4, '#f43f5e', 110, 0.22, 2.8); }
+        let hitOpp = null;
+        for (const opp of getEnemyChampions(p.owner.team)) {
+          if (opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(p.x, p.y, opp.x, opp.y) <= p.r + opp.r) {
+            hitOpp = opp; break;
+          }
+        }
+        if (hitOpp) {
+          const blockedByGuard = hitOpp.id === 'xinzhao' && hitOpp.rGuardTimer > 0 && dist(p.owner.x, p.owner.y, hitOpp.x, hitOpp.y) > 178;
+          dealDamage(p.owner, hitOpp, p.raw, 'magic', false, false);
+          if (!blockedByGuard) { hitOpp.gwTimer = Math.max(hitOpp.gwTimer, 3.0); spawnParticles(hitOpp.x, hitOpp.y - 10, 4, '#f43f5e', 110, 0.22, 2.8); }
           state.projectiles.splice(i, 1); continue;
         }
       } else {
@@ -9429,13 +10846,17 @@
         }
         state.projectiles.splice(i, 1);
       }
+      } finally {
+        feedbackScopeStack.pop();
+      }
     }
 
     for (let i = state.axesOnGround.length - 1; i >= 0; i--) {
       const a = state.axesOnGround[i]; a.life -= dt;
       if (a.owner.alive && dist(a.owner.x, a.owner.y, a.x, a.y) <= 44) {
         a.owner.cds.Q = Math.max(0.4, a.owner.cds.Q - 4.5);
-        a.owner.specialStat++; SFX.axePickup();
+        a.owner.specialStat++;
+        withFeedback(isPlayerRelated(a.owner), () => SFX.axePickup());
         spawnParticles(a.x, a.y, 12, '#7dd3fc', 100, 0.32, 3.5);
         addFloatText(a.owner.x, a.owner.y - 16, 'NHẶT RÌU (-4.5s Q)', '#7dd3fc', 12);
         state.axesOnGround.splice(i, 1);
@@ -9444,10 +10865,12 @@
     syncOlafAxeState();
 
     for (const tur of getAllTurrets()) updateTurret(tur, dt);
-    updateMinions(dt);
+    withFeedback(false, () => {
+      updateJungleMonsters(dt);
+      updateMinions(dt);
+    });
     updateAI(dt);
-    updateChampion(state.fighters.blue, dt);
-    updateChampion(state.fighters.red, dt);
+    for (const ch of getAllChampions()) updateChampion(ch, dt);
 
     for (let i = state.slashFx.length - 1; i >= 0; i--) { state.slashFx[i].life -= dt; if (state.slashFx[i].life <= 0) state.slashFx.splice(i, 1); }
     for (let i = state.particles.length - 1; i >= 0; i--) { const p = state.particles[i]; p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.94; p.vy *= 0.94; if (p.life <= 0) state.particles.splice(i, 1); }
@@ -9659,6 +11082,32 @@
       c.strokeStyle = 'rgba(126, 249, 255, 0.9)'; c.lineWidth = 2.4;
       c.beginPath(); c.ellipse(0, 5, 27, 12, 0, 0, Math.PI * 2); c.stroke();
     }
+    if (ch.recall) {
+      const prog = clamp(1 - ch.recall.timer / ch.recall.maxTimer, 0, 1);
+      const t = performance.now() * 0.004;
+      c.save();
+      // Rising vertical cyan arcane light beam
+      const beamG = c.createLinearGradient(0, -110 * (0.4 + prog * 0.6), 0, 12);
+      beamG.addColorStop(0, 'rgba(56, 189, 248, 0)');
+      beamG.addColorStop(0.65, `rgba(56, 189, 248, ${(0.20 + prog * 0.25).toFixed(3)})`);
+      beamG.addColorStop(1, `rgba(186, 230, 253, ${(0.35 + prog * 0.30).toFixed(3)})`);
+      c.fillStyle = beamG;
+      c.fillRect(-22, -110 * (0.4 + prog * 0.6), 44, 118 * (0.4 + prog * 0.6));
+      // Spinning outer cyan rune ring
+      c.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+      c.lineWidth = 2.6;
+      c.setLineDash([8, 5]);
+      c.lineDashOffset = -t * 14;
+      c.beginPath(); c.ellipse(0, 4, 34, 16, 0, 0, Math.PI * 2); c.stroke();
+      c.setLineDash([]);
+      // Golden progress arc filling up to full recall
+      c.strokeStyle = '#fde047';
+      c.lineWidth = 3.0;
+      c.beginPath();
+      c.ellipse(0, 4, 28, 13, 0, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * prog);
+      c.stroke();
+      c.restore();
+    }
     for (const r of CHAMP_RINGS_S4) r.draw(c, ch, opp, champApi);
     if (ch === getPlayer() && (ch.standAttack || ch.attackMove || state.attackRangeFlash > 0)) {
       const standRad = getEffectiveAttackRange(ch);
@@ -9677,14 +11126,23 @@
   }
 
   function drawOverheadBar(c, ch) {
-    if (!ch || !ch.alive || ch.untargetableTimer > 0 || (ch === getEnemy() && isUnitStealthed(ch))) return;
+    if (!ch || !ch.alive || ch.untargetableTimer > 0) return;
+    if (ch.team !== getLocalTeam() && isUnitStealthed(ch)) return;
+    if (state.gameMode === '5v5' && !isNearCamera(ch.x, ch.y, 120)) return;
     const sc = getChampScale(ch);
     const x = ch.x, y = ch.y - 68 * sc - ch.airborneZ;
     const bw = 78, bh = 8;
+    const isMe = ch === getPlayer();
     c.save();
+    if (ch.team === getLocalTeam() && ch.brushHidden) c.globalAlpha = isMe ? 0.78 : 0.65;
+    let displayName = ch.name;
+    if (state.gameMode === '5v5' && window.GameAI5v5 && ch.role) {
+      const rl = window.GameAI5v5.ROLE_LABELS[ch.role];
+      if (rl) displayName = `[${rl.short}] ${ch.name}`;
+    }
     c.font = 'bold 12px "Segoe UI", sans-serif'; c.textAlign = 'center';
-    c.fillStyle = '#000'; c.fillText(ch.name, x + 1, y - 6);
-    c.fillStyle = '#f8fafc'; c.fillText(ch.name, x, y - 7);
+    c.fillStyle = '#000'; c.fillText(displayName, x + 1, y - 6);
+    c.fillStyle = isMe ? '#fde047' : '#f8fafc'; c.fillText(displayName, x, y - 7);
 
     if (ch.stunTimer > 0) {
       const t = performance.now() * 0.011;
@@ -9708,7 +11166,13 @@
     if (ch.airborneTimer > 0) considerStatus({ priority: 230, text: 'HẤT TUNG', color: '#7ef9ff' });
     if (ch.gwTimer > 0) considerStatus({ priority: 260, text: 'VẾT THƯƠNG SÂU', color: '#f43f5e' });
     if (ch.igniteTimer > 0) considerStatus({ priority: 270, text: 'THIÊU ĐỐT', color: '#fb923c' });
+    if (ch.redBurnTimer > 0) considerStatus({ priority: 275, text: 'THIÊU ĐỐT (BÙA ĐỎ)', color: '#f87171' });
     if (ch.fearTimer > 0) considerStatus({ priority: 280, text: `HOẢNG SỢ (${ch.fearTimer.toFixed(1)}s)`, color: '#f97316' });
+    if (ch.brushHidden) considerStatus({ priority: 155, text: 'TÀNG HÌNH · BỤI CỎ', color: '#6ee7b7' });
+    if (ch.recall) considerStatus({ priority: 145, text: `BIẾN VỀ (${ch.recall.timer.toFixed(1)}s)`, color: '#38bdf8' });
+    if (ch.inFountain && (ch.hp < ch.maxHp || (ch.maxMana > 0 && ch.mana < ch.maxMana))) {
+      considerStatus({ priority: 310, text: 'TẾ ĐÀN · HỒI PHỤC', color: '#34d399' });
+    }
     if (ch.silenceTimer > 0) considerStatus({ priority: 290, text: `CÂM LẶNG (${ch.silenceTimer.toFixed(1)}s)`, color: '#7ef9ff' });
     if (!state.aiEnabled && !isPvPMode() && ch === getEnemy()) considerStatus({ priority: 999, text: 'AI: TẮT', color: '#94a3b8' });
     for (const def of CHAMP_OVERHEAD_STATUS) {
@@ -9719,6 +11183,14 @@
       c.font = 'bold 10px "Segoe UI", sans-serif';
       c.fillStyle = ohStatus.color;
       c.fillText(ohStatus.text, x, y - 20);
+    }
+    if (ch.recall) {
+      const rProg = clamp(1 - ch.recall.timer / ch.recall.maxTimer, 0, 1);
+      const rbw = 70, rbh = 4.5, rbx = x - rbw / 2, rby = y - 38;
+      c.fillStyle = 'rgba(6, 14, 26, 0.85)';
+      c.fillRect(rbx - 1, rby - 1, rbw + 2, rbh + 2);
+      c.fillStyle = '#38bdf8';
+      c.fillRect(rbx, rby, rbw * rProg, rbh);
     }
 
     const bx = x - bw / 2 - 11, by = y + 4;
@@ -9740,7 +11212,7 @@
 
     const hpPct = clamp(ch.hp / ch.maxHp, 0, 1);
     const shPct = clamp(ch.shield / ch.maxHp, 0, 1 - hpPct);
-    c.fillStyle = ch.team === 'blue' ? '#22c55e' : '#dc2626';
+    c.fillStyle = ch === getPlayer() ? '#22c55e' : (ch.team === getLocalTeam() ? '#38bdf8' : '#dc2626');
     c.fillRect(x - bw / 2, y, bw * hpPct, bh);
     if (shPct > 0) { c.fillStyle = '#e2e8f0'; c.fillRect(x - bw / 2 + bw * hpPct, y, bw * shPct, bh); }
 
@@ -9854,18 +11326,103 @@
 
     for (const gfx of CHAMP_GROUND_FX_POST) gfx.draw(ctx, champApi);
 
+    const nowSec = performance.now() * 0.001;
+    if (state.gameMode === '5v5' && window.GameJungle) {
+      window.GameJungle.draw(ctx, state.jungleCampRespawns, state.matchTime);
+    }
+
     const renderList = getAllTurrets()
       .map(tur => ({ y: tur.y + 4, draw: () => drawTurret(ctx, tur) }));
     if (state.gameMode === '1v1') renderList.push({ y: BENCH_OBB.y + 8, draw: () => drawWoodenBench(ctx) });
     for (const def of CHAMP_COLLECTORS) def.collectRenderItems(renderList, ctx, champApi);
     for (const wd of state.wards) renderList.push({ y: wd.y - 1, draw: () => drawWard(ctx, wd) });
     for (const m of state.minions) if (m.alive) renderList.push({ y: m.y, draw: () => drawMinion(ctx, m) });
-    for (const ch of [state.fighters.blue, state.fighters.red]) {
+    if (state.gameMode === '5v5' && window.GameNeutralMonsters) {
+      for (const nm of state.neutralMonsters) {
+        if (!nm.alive) continue;
+        renderList.push({
+          y: nm.y,
+          draw: () => window.GameNeutralMonsters.draw(ctx, nm, nowSec)
+        });
+      }
+    }
+    const localTeamNow = getLocalTeam();
+    for (const ch of getAllChampions()) {
       if (ch && ch.alive) {
-        if (ch === getEnemy() && isUnitStealthed(ch)) continue;
+        if (ch.team !== localTeamNow && isUnitStealthed(ch)) continue;
+        if (state.gameMode === '5v5' && !isNearCamera(ch.x, ch.y, 160)) continue;
+        const isMe = ch === getPlayer();
+        const allyBushStealth = !!(ch.team === localTeamNow && ch.brushHidden);
         renderList.push({
           y: ch.y,
-          draw: () => (CHAMPIONS[ch.id] || CHAMPIONS.katarina).draw(ctx, ch, champApi)
+          draw: () => {
+            if (isMe && state.gameMode === '5v5') {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(253, 224, 71, 0.72)';
+              ctx.lineWidth = 2.0;
+              ctx.beginPath();
+              ctx.ellipse(ch.x, ch.y + 5, 29, 12.5, 0, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.restore();
+            }
+            if (ch.dragonBuffTimer > 0 || ch.roshanBuffTimer > 0 || ch.blueBuffTimer > 0 || ch.redBuffTimer > 0) {
+              ctx.save();
+              if (ch.dragonBuffTimer > 0 || ch.roshanBuffTimer > 0) {
+                const pulse = 0.28 + 0.14 * Math.sin(nowSec * 3.8);
+                ctx.strokeStyle = ch.roshanBuffTimer > 0
+                  ? `rgba(250, 204, 21, ${pulse.toFixed(3)})`
+                  : `rgba(251, 146, 60, ${pulse.toFixed(3)})`;
+                ctx.lineWidth = 2.4;
+                ctx.beginPath();
+                ctx.ellipse(ch.x, ch.y + 5, 28, 12, 0, 0, Math.PI * 2);
+                ctx.stroke();
+              }
+              if (ch.blueBuffTimer > 0) {
+                const bp = 0.50 + 0.24 * Math.sin(nowSec * 4.4);
+                ctx.strokeStyle = `rgba(56, 189, 248, ${bp.toFixed(3)})`;
+                ctx.lineWidth = 2.6;
+                ctx.setLineDash([12, 6]);
+                ctx.lineDashOffset = -nowSec * 28;
+                ctx.beginPath();
+                ctx.ellipse(ch.x, ch.y + 5, 25, 10.5, 0, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+              if (ch.redBuffTimer > 0) {
+                const rp = 0.50 + 0.24 * Math.sin(nowSec * 4.8 + 1.0);
+                ctx.strokeStyle = `rgba(239, 68, 68, ${rp.toFixed(3)})`;
+                ctx.lineWidth = 2.6;
+                ctx.setLineDash([12, 6]);
+                ctx.lineDashOffset = nowSec * 28;
+                ctx.beginPath();
+                ctx.ellipse(ch.x, ch.y + 5, 31, 13, 0, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+              ctx.restore();
+            }
+            if (allyBushStealth) {
+              ctx.save();
+              if (isMe) {
+                const mp = 0.28 + 0.14 * Math.sin(nowSec * 4.2);
+                ctx.strokeStyle = `rgba(110, 231, 183, ${mp.toFixed(3)})`;
+                ctx.fillStyle = `rgba(16, 185, 129, ${(mp * 0.35).toFixed(3)})`;
+                ctx.lineWidth = 1.8;
+                ctx.beginPath();
+                ctx.ellipse(ch.x, ch.y + 5, 24, 10.5, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+              }
+              ctx.globalAlpha = isMe ? 0.46 : 0.55;
+              (CHAMPIONS[ch.id] || CHAMPIONS.katarina).draw(ctx, ch, champApi);
+              ctx.restore();
+              if (window.GameJungle && window.GameJungle.drawBushOverlay) {
+                window.GameJungle.drawBushOverlay(ctx, ch, nowSec);
+              }
+            } else {
+              (CHAMPIONS[ch.id] || CHAMPIONS.katarina).draw(ctx, ch, champApi);
+            }
+          }
         });
       }
     }
@@ -9874,7 +11431,17 @@
         y: p.y + (p.type === 'turretShot' ? 60 : (CHAMP_PROJ_Y_OFFSET[p.type] || 0)),
         draw: () => {
           ctx.save(); ctx.translate(p.x, p.y);
-          if (CHAMP_PROJECTILES[p.type]) {
+          if (p.type === 'pluginAuto') {
+            if (p.renderType && CHAMP_PROJECTILES[p.renderType]) {
+              CHAMP_PROJECTILES[p.renderType](ctx, p, champApi);
+            } else {
+              const col = p.color || '#60a5fa';
+              ctx.shadowColor = col; ctx.shadowBlur = 10;
+              ctx.fillStyle = col; ctx.beginPath(); ctx.arc(0, 0, 5.2, 0, Math.PI * 2); ctx.fill();
+              ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(-1, -1, 2.4, 0, Math.PI * 2); ctx.fill();
+              ctx.shadowBlur = 0;
+            }
+          } else if (CHAMP_PROJECTILES[p.type]) {
             CHAMP_PROJECTILES[p.type](ctx, p, champApi);
           } else if (p.type === 'turretShot') {
             const col = p.owner.team === 'blue' ? '#38bdf8' : '#ef4444';
@@ -9909,6 +11476,118 @@
       ctx.save();
       if (CHAMP_SLASH_FX[s.type]) {
         CHAMP_SLASH_FX[s.type](ctx, s, a, champApi);
+      } else if (s.type === 'neutralShot') {
+        ctx.globalAlpha = a;
+        if (s.style === 'lightning') {
+          const mx = (s.sx + s.ex) * 0.5 + (Math.sin(nowSec * 60 + s.sx) * 14);
+          const my = (s.sy + s.ey) * 0.5 + (Math.cos(nowSec * 52 + s.sy) * 10);
+          ctx.strokeStyle = s.color || '#38bdf8';
+          ctx.shadowColor = s.color || '#38bdf8';
+          ctx.shadowBlur = 12;
+          ctx.lineWidth = 3.2 * a + 1;
+          ctx.beginPath();
+          ctx.moveTo(s.sx, s.sy);
+          ctx.lineTo(mx, my);
+          ctx.lineTo(s.ex, s.ey);
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+        } else {
+          const tProg = 1 - a;
+          const px = lerp(s.sx, s.ex, tProg);
+          const py = lerp(s.sy, s.ey, tProg);
+          ctx.strokeStyle = s.color || '#f97316';
+          ctx.lineWidth = s.style === 'fire' ? 4.5 : 2.6;
+          ctx.beginPath();
+          ctx.moveTo(lerp(s.sx, s.ex, Math.max(0, tProg - 0.35)), lerp(s.sy, s.ey, Math.max(0, tProg - 0.35)));
+          ctx.lineTo(px, py);
+          ctx.stroke();
+          ctx.fillStyle = s.style === 'fire' ? '#fef08a' : '#f8fafc';
+          ctx.shadowColor = s.color || '#f97316';
+          ctx.shadowBlur = 10;
+          ctx.beginPath(); ctx.arc(px, py, s.style === 'fire' ? 7 : 5, 0, Math.PI * 2); ctx.fill();
+          ctx.shadowBlur = 0;
+        }
+      } else if (s.type === 'neutralStomp') {
+        const p = 1 - a;
+        const rr = 16 + p * (s.r || 135);
+        ctx.strokeStyle = s.color || '#f59e0b';
+        ctx.globalAlpha = a * 0.9;
+        ctx.lineWidth = 5 * a + 1.5;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 4, rr, rr * 0.56, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = a * 0.22;
+        ctx.fillStyle = s.color || '#f59e0b';
+        ctx.fill();
+      } else if (s.type === 'smiteStrike') {
+        const boltCol = s.isChamp ? '#38bdf8' : '#fbbf24';
+        const glowCol = s.isChamp ? 'rgba(56, 189, 248, 0.35)' : 'rgba(251, 191, 36, 0.38)';
+        const coreCol = s.isChamp ? '#e0f2fe' : '#fefce8';
+        const topY = s.y - 195;
+        const p = 1 - a;
+
+        // Vertical outer aura column
+        ctx.fillStyle = glowCol;
+        ctx.globalAlpha = a * 0.85;
+        ctx.fillRect(s.x - 16 * a, topY, 32 * a, 198);
+
+        // Ground shockwave ellipse ring
+        ctx.strokeStyle = boltCol;
+        ctx.lineWidth = 4.2 * a + 1.0;
+        ctx.globalAlpha = a * 0.92;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 4, 14 + p * 54, 8 + p * 30, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Jagged primary lightning bolt
+        const zig = [
+          [s.x + 8, topY],
+          [s.x - 10, topY + 46],
+          [s.x + 12, topY + 86],
+          [s.x - 11, topY + 130],
+          [s.x + 7, topY + 162],
+          [s.x, s.y + 2]
+        ];
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = boltCol;
+        ctx.lineWidth = 9.5 * a + 2;
+        ctx.globalAlpha = a;
+        ctx.beginPath();
+        ctx.moveTo(zig[0][0], zig[0][1]);
+        for (let zi = 1; zi < zig.length; zi++) ctx.lineTo(zig[zi][0], zig[zi][1]);
+        ctx.stroke();
+
+        // Forked side arcs
+        ctx.lineWidth = 3.2 * a + 1;
+        ctx.beginPath();
+        ctx.moveTo(zig[2][0], zig[2][1]);
+        ctx.lineTo(zig[2][0] + 22, zig[2][1] + 26);
+        ctx.lineTo(zig[2][0] + 30, zig[2][1] + 44);
+        ctx.moveTo(zig[3][0], zig[3][1]);
+        ctx.lineTo(zig[3][0] - 20, zig[3][1] + 22);
+        ctx.stroke();
+
+        // White-hot core bolt
+        ctx.strokeStyle = coreCol;
+        ctx.lineWidth = 3.6 * a + 1.0;
+        ctx.beginPath();
+        ctx.moveTo(zig[0][0], zig[0][1]);
+        for (let zi = 1; zi < zig.length; zi++) ctx.lineTo(zig[zi][0], zig[zi][1]);
+        ctx.stroke();
+      } else if (s.type === 'recallBlink') {
+        const p = 1 - a;
+        const grad = ctx.createLinearGradient(s.x, s.y - 160, s.x, s.y + 12);
+        grad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+        grad.addColorStop(0.55, `rgba(56, 189, 248, ${(0.45 * a).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(253, 224, 71, ${(0.55 * a).toFixed(3)})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(s.x - 24 * a, s.y - 160, 48 * a, 172);
+        ctx.strokeStyle = `rgba(125, 211, 252, ${a.toFixed(3)})`;
+        ctx.lineWidth = 3.6;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 4, 18 + p * 50, 9 + p * 24, 0, 0, Math.PI * 2);
+        ctx.stroke();
       } else if (s.type === 'levelUp') {
         const grad = ctx.createLinearGradient(s.x, s.y - 130, s.x, s.y + 10);
         grad.addColorStop(0, 'rgba(253, 224, 71, 0)');
@@ -9953,8 +11632,7 @@
       }
     }
 
-    drawOverheadBar(ctx, state.fighters.blue);
-    drawOverheadBar(ctx, state.fighters.red);
+    for (const ch of getAllChampions()) drawOverheadBar(ctx, ch);
     for (const cl of state.lbClones) {
       if (!cl.alive) continue;
       drawOverheadBar(ctx, cl);
@@ -10021,18 +11699,58 @@
       mc.fillStyle = '#fde047';
       mc.beginPath(); mc.arc((wd.x / W) * mw, (wd.y / H) * mh, 2.5, 0, Math.PI * 2); mc.fill();
     }
+    if (!is1v1 && window.GameJungle) {
+      for (const camp of window.GameJungle.camps) {
+        const aliveUnits = state.neutralMonsters.filter(m => m.alive && m.campId === camp.id);
+        if (!aliveUnits.length) continue;
+        const mx = (camp.x / W) * mw;
+        const my = (camp.y / H) * mh;
+        if (camp.boss) {
+          mc.save();
+          mc.translate(mx, my);
+          mc.rotate(Math.PI / 4);
+          mc.fillStyle = camp.pitType === 'dragon' ? '#f97316' : '#fde047';
+          mc.strokeStyle = '#0f172a';
+          mc.lineWidth = 1.0;
+          mc.fillRect(-3.6, -3.6, 7.2, 7.2);
+          mc.strokeRect(-3.6, -3.6, 7.2, 7.2);
+          mc.restore();
+        } else if (camp.buffType === 'blue' || camp.buffType === 'red') {
+          mc.fillStyle = camp.buffType === 'blue' ? '#38bdf8' : '#ef4444';
+          mc.strokeStyle = '#0f172a';
+          mc.lineWidth = 0.9;
+          mc.beginPath(); mc.arc(mx, my, 3.4, 0, Math.PI * 2); mc.fill(); mc.stroke();
+        } else {
+          mc.fillStyle = camp.tier === 'ancient' ? '#5eead4' : '#eab308';
+          mc.beginPath(); mc.arc(mx, my, camp.tier === 'ancient' ? 2.7 : 2.1, 0, Math.PI * 2); mc.fill();
+        }
+      }
+    }
     if (is1v1) {
       mc.fillStyle = '#6e4c2c';
       mc.save(); mc.translate((BENCH_OBB.x / W) * mw, (BENCH_OBB.y / H) * mh); mc.rotate(BENCH_OBB.angle); mc.fillRect(-13, -3, 26, 6); mc.restore();
     }
 
     for (const mm of CHAMP_MINIMAP_MID) mm.draw(mc, mw, mh, W, H, is1v1, champApi);
-    for (const ch of [state.fighters.blue, state.fighters.red]) {
-      if (!ch || !ch.alive || (ch === getEnemy() && isUnitStealthed(ch))) continue;
+    for (const ch of getAllChampions()) {
+      if (!ch || !ch.alive || (ch.team !== getLocalTeam() && isUnitStealthed(ch))) continue;
       const mx = (ch.x / W) * mw, my = (ch.y / H) * mh;
-      mc.fillStyle = ch.team === 'blue' ? '#0ea5e9' : '#dc2626';
-      mc.strokeStyle = '#ffffff'; mc.lineWidth = is1v1 ? 1.8 : 1.6;
-      mc.beginPath(); mc.arc(mx, my, is1v1 ? 5.5 : 5.2, 0, Math.PI * 2); mc.fill(); mc.stroke();
+      const isMe = ch === getPlayer();
+      mc.fillStyle = ch.team === 'blue' ? (isMe ? '#22c55e' : '#0ea5e9') : '#dc2626';
+      mc.strokeStyle = isMe ? '#fde047' : '#ffffff';
+      mc.lineWidth = is1v1 ? 1.8 : (isMe ? 1.9 : 1.2);
+      const rad = is1v1 ? 5.5 : (isMe ? 5.6 : 4.5);
+      mc.beginPath(); mc.arc(mx, my, rad, 0, Math.PI * 2); mc.fill(); mc.stroke();
+      if (!is1v1 && window.GameAI5v5 && ch.role) {
+        const rl = window.GameAI5v5.ROLE_LABELS[ch.role];
+        if (rl) {
+          mc.fillStyle = '#ffffff';
+          mc.font = '800 5.5px sans-serif';
+          mc.textAlign = 'center';
+          mc.textBaseline = 'middle';
+          mc.fillText(rl.initial, mx, my + 0.4);
+        }
+      }
     }
     for (const mm of CHAMP_MINIMAP_POST) mm.draw(mc, mw, mh, W, H, is1v1, champApi);
 
@@ -10098,6 +11816,47 @@
       c.beginPath(); c.arc(24, 24, 9, Math.PI, Math.PI * 2.5); c.stroke();
       c.fillStyle = '#fca5a5';
       c.beginPath(); c.moveTo(24, 34); c.lineTo(17, 23); c.lineTo(21, 23); c.lineTo(21, 14); c.lineTo(27, 14); c.lineTo(27, 23); c.lineTo(31, 23); c.closePath(); c.fill();
+    } else if (spellId === 'smite') {
+      const sg = c.createLinearGradient(0, 0, 0, 48);
+      sg.addColorStop(0, '#3a1906');
+      sg.addColorStop(1, '#180a04');
+      c.fillStyle = sg; c.fillRect(0, 0, 48, 48);
+      // Bottom golden-orange impact ring
+      c.strokeStyle = 'rgba(251, 191, 36, 0.85)'; c.lineWidth = 2.4;
+      c.beginPath(); c.ellipse(24, 38, 13, 5.2, 0, 0, Math.PI * 2); c.stroke();
+      c.fillStyle = 'rgba(249, 115, 22, 0.45)'; c.fill();
+      // Blazing-gold lightning bolt striking downward
+      c.fillStyle = '#fbbf24';
+      c.beginPath();
+      c.moveTo(27, 4); c.lineTo(15, 22); c.lineTo(24, 22);
+      c.lineTo(19, 39); c.lineTo(34, 18); c.lineTo(25, 18);
+      c.closePath(); c.fill();
+      c.fillStyle = '#fef08a';
+      c.beginPath();
+      c.moveTo(26, 8); c.lineTo(19, 20); c.lineTo(25, 20);
+      c.lineTo(22, 32); c.lineTo(30, 19); c.lineTo(25, 19);
+      c.closePath(); c.fill();
+      // Side sparks
+      c.fillStyle = '#fde047';
+      c.beginPath(); c.arc(13, 14, 1.8, 0, Math.PI * 2); c.arc(36, 28, 1.6, 0, Math.PI * 2); c.arc(12, 32, 1.4, 0, Math.PI * 2); c.fill();
+    } else if (spellId === 'recall') {
+      const rg = c.createRadialGradient(24, 24, 4, 24, 24, 28);
+      rg.addColorStop(0, '#0f3d6e');
+      rg.addColorStop(1, '#061326');
+      c.fillStyle = rg; c.fillRect(0, 0, 48, 48);
+      // Glowing cyan-gold rune portal ring
+      c.strokeStyle = '#38bdf8'; c.lineWidth = 2.6;
+      c.beginPath(); c.arc(24, 25, 14, 0, Math.PI * 2); c.stroke();
+      c.strokeStyle = 'rgba(253, 224, 71, 0.78)'; c.lineWidth = 1.6;
+      c.beginPath(); c.ellipse(24, 34, 13, 4.5, 0, 0, Math.PI * 2); c.stroke();
+      // Vertical beam + upward recall chevron
+      c.fillStyle = 'rgba(125, 211, 252, 0.35)';
+      c.fillRect(20, 8, 8, 26);
+      c.fillStyle = '#e0f2fe';
+      c.beginPath();
+      c.moveTo(24, 8); c.lineTo(15, 21); c.lineTo(20.5, 21);
+      c.lineTo(20.5, 32); c.lineTo(27.5, 32); c.lineTo(27.5, 21); c.lineTo(33, 21);
+      c.closePath(); c.fill();
     }
     c.restore();
   }
@@ -10123,6 +11882,8 @@
 
     drawIco('ico-D', (c, w) => drawSpellIcon(c, spells.D, w));
     drawIco('ico-F', (c, w) => drawSpellIcon(c, spells.F, w));
+    const icoB = document.getElementById('ico-B');
+    if (icoB) drawIco('ico-B', (c, w) => drawSpellIcon(c, 'recall', w));
   }
 
   // =========================================================================
@@ -10218,7 +11979,7 @@
     });
     grid.appendChild(randCard);
 
-    // Summoner Spell 6-button grid
+    // Summoner Spell 7-button grid
     const spGrid = document.getElementById('cs-spell-grid');
     spGrid.innerHTML = '';
     for (const spId of SPELL_LIST) {
@@ -10392,6 +12153,18 @@
       else refreshChampSelectUI();
     });
 
+    document.querySelectorAll('#cs-role-row [data-role]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        SFX.init(); SFX.uiClick();
+        const role = btn.dataset.role || 'auto';
+        state.playerRole = role;
+        if (role === 'jungle' && state.playerSpells.D !== 'smite' && state.playerSpells.F !== 'smite') {
+          state.playerSpells.F = 'smite';
+        }
+        refreshChampSelectUI();
+      });
+    });
+
     document.getElementById('cs-start-btn').addEventListener('click', () => {
       if (isPvPMode() && (!isNetConnected() || isNetClient())) return;
       SFX.init(); SFX.uiClick();
@@ -10425,6 +12198,21 @@
 
     // 1v1 sub-mode switcher & PvP room bar
     document.getElementById('cs-submode-row').style.display = is1v1 ? 'flex' : 'none';
+    const roleRowEl = document.getElementById('cs-role-row');
+    if (roleRowEl) {
+      roleRowEl.style.display = is1v1 ? 'none' : 'flex';
+      roleRowEl.querySelectorAll('[data-role]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.role === (state.playerRole || 'auto'));
+      });
+      const previewEl = document.getElementById('cs-team-preview');
+      if (previewEl && window.GameAI5v5) {
+        const effRole = state.playerRole === 'auto'
+          ? window.GameAI5v5.getDefaultRole(state.playerType)
+          : state.playerRole;
+        const rl = window.GameAI5v5.ROLE_LABELS[effRole] || window.GameAI5v5.ROLE_LABELS.mid;
+        previewEl.innerHTML = `Mỗi bên 5 tướng đủ 5 vị trí (<b>TOP · JG · MID · ADC · SUP</b>) tại tế đàn — Bạn sẽ đảm nhận <b>${rl.name} (${rl.short})</b>${effRole === 'jungle' ? ' · Khuyên dùng <b>Trừng Trị</b>' : ''}`;
+      }
+    }
     document.getElementById('cs-sub-ai').classList.toggle('active', state.matchSubMode !== 'pvp');
     document.getElementById('cs-sub-pvp').classList.toggle('active', state.matchSubMode === 'pvp');
     renderRoomBar();
@@ -10615,13 +12403,52 @@
     document.getElementById('respawn-scale-hint').textContent = `HS HIỆN TẠI: ${curResp.total.toFixed(1)}s`;
     document.getElementById('hud-lvl').textContent = pl.level;
 
-    const blueTurret = getAlliedTurret('blue'), redTurret = getAlliedTurret('red');
-    const btPct = Math.ceil((blueTurret.hp / blueTurret.maxHp) * 100);
-    const rtPct = Math.ceil((redTurret.hp / redTurret.maxHp) * 100);
-    document.getElementById('blue-turret-pct').textContent = `${btPct}%`;
-    document.getElementById('red-turret-pct').textContent = `${rtPct}%`;
-    document.getElementById('blue-turret-fill').style.width = `${btPct}%`;
-    document.getElementById('red-turret-fill').style.width = `${rtPct}%`;
+    const is5v5Hud = state.gameMode === '5v5';
+    const stripEl = document.getElementById('team-strip-5v5');
+    if (stripEl) {
+      stripEl.style.display = is5v5Hud ? 'flex' : 'none';
+      if (is5v5Hud && window.GameAI5v5) {
+        const renderTeamRow = (elId, team, cls) => {
+          const row = document.getElementById(elId);
+          if (!row) return;
+          const champs = getTeamChampions(team);
+          row.innerHTML = champs.map(ch => {
+            const rl = window.GameAI5v5.ROLE_LABELS[ch.role] || { short: '?', color: '#cbd5e1' };
+            const pct = ch.alive ? clamp((ch.hp / Math.max(1, ch.maxHp)) * 100, 0, 100) : 0;
+            const barCol = ch === pl ? '#22c55e' : (team === 'blue' ? '#38bdf8' : '#ef4444');
+            return `<div class="ts-chip ${cls}${ch === pl ? ' ts-me' : ''}${ch.alive ? '' : ' ts-dead'}">`
+              + `<div class="ts-top"><span class="ts-role" style="color:${rl.color};">${rl.short}</span><span class="ts-name">${ch.name}</span></div>`
+              + (ch.alive
+                ? `<div class="ts-hp-track"><div class="ts-hp-fill" style="width:${pct.toFixed(0)}%;background:${barCol};"></div></div>`
+                : `<div class="ts-dead-txt">${Math.max(0, ch.respawnTimer).toFixed(0)}s</div>`)
+              + `</div>`;
+          }).join('');
+        };
+        renderTeamRow('team-strip-blue', 'blue', 'ts-blue-c');
+        renderTeamRow('team-strip-red', 'red', 'ts-red-c');
+      }
+    }
+
+    if (is5v5Hud) {
+      const btAll = getAllTurrets().filter(t => t && t.team === 'blue');
+      const rtAll = getAllTurrets().filter(t => t && t.team === 'red');
+      const bAlive = btAll.filter(t => t.alive).length;
+      const rAlive = rtAll.filter(t => t.alive).length;
+      const btPct = Math.ceil((btAll.reduce((s, t) => s + t.hp, 0) / Math.max(1, btAll.reduce((s, t) => s + t.maxHp, 0))) * 100);
+      const rtPct = Math.ceil((rtAll.reduce((s, t) => s + t.hp, 0) / Math.max(1, rtAll.reduce((s, t) => s + t.maxHp, 0))) * 100);
+      document.getElementById('blue-turret-pct').textContent = `${bAlive}/${btAll.length}`;
+      document.getElementById('red-turret-pct').textContent = `${rAlive}/${rtAll.length}`;
+      document.getElementById('blue-turret-fill').style.width = `${btPct}%`;
+      document.getElementById('red-turret-fill').style.width = `${rtPct}%`;
+    } else {
+      const blueTurret = getAlliedTurret('blue'), redTurret = getAlliedTurret('red');
+      const btPct = Math.ceil((blueTurret.hp / blueTurret.maxHp) * 100);
+      const rtPct = Math.ceil((redTurret.hp / redTurret.maxHp) * 100);
+      document.getElementById('blue-turret-pct').textContent = `${btPct}%`;
+      document.getElementById('red-turret-pct').textContent = `${rtPct}%`;
+      document.getElementById('blue-turret-fill').style.width = `${btPct}%`;
+      document.getElementById('red-turret-fill').style.width = `${rtPct}%`;
+    }
 
     const respPill = document.getElementById('respawn-pill');
     if (!pl.alive && !state.roundOver) {
@@ -10633,7 +12460,7 @@
     } else respPill.style.display = 'none';
 
     const enRespPill = document.getElementById('enemy-respawn-pill');
-    if (!en.alive && !state.roundOver) {
+    if (!is5v5Hud && !en.alive && !state.roundOver) {
       enRespPill.style.display = 'block';
       document.getElementById('enemy-respawn-name').textContent = en.name.toUpperCase();
       document.getElementById('enemy-respawn-sec').textContent = Math.max(0, en.respawnTimer).toFixed(1);
@@ -10662,6 +12489,9 @@
     document.getElementById('stk-W').textContent = '';
     document.getElementById('stk-E').textContent = '';
     document.getElementById('stk-R').textContent = '';
+
+    const plPlugin = CHAMPIONS[pl.id];
+    const pluginHud = (plPlugin && typeof plPlugin.getHudState === 'function') ? plPlugin.getHudState(pl, en, champApi) : null;
 
     if (pl.id === 'masteryi') {
       const manaPct = clamp((pl.mana / pl.maxMana) * 100, 0, 100);
@@ -10858,7 +12688,19 @@
       else if (pl.jayceWTimer > 0) document.getElementById('stk-W').textContent = `${pl.jayceWTimer.toFixed(1)}s`;
       if (pl.jayceGateMs > 0) document.getElementById('stk-E').textContent = '+TỐC';
       document.getElementById('stk-R').textContent = isH ? 'BÚA' : 'PHÁO';
-    } else {
+    } else if (pl.id === 'ahri') {
+      const manaPct = clamp((pl.mana / pl.maxMana) * 100, 0, 100);
+      document.getElementById('res-fill').style.width = `${manaPct}%`;
+      document.getElementById('res-fill').style.background = 'linear-gradient(180deg,#38bdf8,#1d4ed8)';
+      document.getElementById('res-text').textContent = `${Math.floor(pl.mana)} / ${pl.maxMana}`;
+      document.getElementById('stk-P').textContent = '';
+      document.getElementById('stk-Q').textContent = '';
+      if (pl.ahriWTimer > 0) document.getElementById('stk-W').textContent = `${pl.ahriWTimer.toFixed(1)}s`;
+      const ahriRCharges = Number.isFinite(pl.ahriRCharges) ? Math.max(0, pl.ahriRCharges) : 0;
+      if (pl.ahriRUntil > 0) {
+        document.getElementById('stk-R').textContent = ahriRCharges > 0 ? `x${ahriRCharges}` : `${Math.ceil(pl.ahriRUntil)}s`;
+      }
+    } else if (pl.id === 'katarina') {
       const myDags = state.daggers.filter(d => d.owner === pl).length;
       if (pl.rChannel) {
         document.getElementById('res-fill').style.width = `${(pl.rChannel.timer / pl.rChannel.maxTimer) * 100}%`;
@@ -10871,6 +12713,37 @@
       }
       document.getElementById('stk-P').textContent = myDags > 0 ? `x${myDags}` : '';
       document.getElementById('stk-Q').textContent = '';
+    } else {
+      const resLabel = (plPlugin && plPlugin.info && plPlugin.info.res) || '';
+      let resPct = 100;
+      let resBg = 'linear-gradient(180deg,#64748b,#334155)';
+      let resTxt = resLabel || 'Không tiêu hao';
+      if (/NĂNG LƯỢNG/i.test(resLabel) && pl.maxMana > 0) {
+        resPct = clamp((pl.mana / pl.maxMana) * 100, 0, 100);
+        resBg = 'linear-gradient(180deg,#38bdf8,#1d4ed8)';
+        resTxt = `${Math.floor(pl.mana)} / ${pl.maxMana}`;
+      } else if (/NỘI NĂNG/i.test(resLabel) && pl.maxEnergy > 0) {
+        resPct = clamp((pl.energy / pl.maxEnergy) * 100, 0, 100);
+        resBg = 'linear-gradient(180deg,#fde047,#ca8a04)';
+        resTxt = `${Math.floor(pl.energy)} / ${pl.maxEnergy}`;
+      }
+      if (pluginHud) {
+        if (Number.isFinite(pluginHud.resPct)) resPct = clamp(pluginHud.resPct, 0, 100);
+        if (pluginHud.resColor) resBg = pluginHud.resColor;
+        if (pluginHud.resText !== undefined) resTxt = String(pluginHud.resText);
+      }
+      document.getElementById('res-fill').style.width = `${resPct}%`;
+      document.getElementById('res-fill').style.background = resBg;
+      document.getElementById('res-text').textContent = resTxt;
+      document.getElementById('stk-P').textContent = '';
+      document.getElementById('stk-Q').textContent = '';
+      if (pluginHud && pluginHud.stacks) {
+        for (const s of ['P', 'Q', 'W', 'E', 'R']) {
+          if (pluginHud.stacks[s] !== undefined) {
+            document.getElementById(`stk-${s}`).textContent = String(pluginHud.stacks[s]);
+          }
+        }
+      }
     }
 
     const wSh = pl.id === 'zed' ? getActiveShadow(pl, 'W') : null;
@@ -10898,23 +12771,41 @@
       const cd = pl.cds[k];
       const mask = document.getElementById(`cd-${k}`);
       const slotEl = mask.parentElement;
+      const pluginRecast = !!(plPlugin && typeof plPlugin.canRecast === 'function' && plPlugin.canRecast(pl, k, champApi));
       const isRecastReady = (k === 'W' && (wSh || leeW2 || rammusW2 || lbW2 || lockeW2 || shyW2))
         || (k === 'R' && ((rSh && rSh.age >= 0.45) || (j4Cat && j4Cat.age >= 0.45) || rivenR2 || lbR2 || lucianR2 || naafiriR2))
-        || (k === 'Q' && (leeQ2 || rivenQWin || rammusQ2 || lockeQ2 || naafiriQ2)) || (k === 'E' && (leeE2 || jaxERecast || yoneE2));
+        || (k === 'Q' && (leeQ2 || rivenQWin || rammusQ2 || lockeQ2 || naafiriQ2)) || (k === 'E' && (leeE2 || jaxERecast || yoneE2))
+        || pluginRecast;
 
-      if (cd > 0 && !isRecastReady) { mask.style.opacity = '1'; mask.textContent = cd >= 10 ? Math.ceil(cd) : cd.toFixed(1); }
+      const ahriRLockout = pl.id === 'ahri' && k === 'R' && pl.ahriRUntil > 0 && pl.ahriRCharges > 0 && pl.ahriRRecastCd > 0;
+      const pluginCdOverride = (pluginHud && pluginHud.cdOverride && Number.isFinite(pluginHud.cdOverride[k]) && pluginHud.cdOverride[k] > 0) ? pluginHud.cdOverride[k] : 0;
+      if (ahriRLockout) { mask.style.opacity = '1'; mask.textContent = pl.ahriRRecastCd.toFixed(1); }
+      else if (pluginCdOverride > 0) { mask.style.opacity = '1'; mask.textContent = pluginCdOverride >= 10 ? Math.ceil(pluginCdOverride) : pluginCdOverride.toFixed(1); }
+      else if (cd > 0 && !isRecastReady) { mask.style.opacity = '1'; mask.textContent = cd >= 10 ? Math.ceil(cd) : cd.toFixed(1); }
       else mask.style.opacity = '0';
       slotEl.classList.remove('ready-glow', 'shadow-glow', 'ult-glow', 'crimson-glow', 'emerald-glow', 'amber-glow', 'magenta-glow', 'slate-glow', 'ember-glow', 'volt-glow', 'light-glow', 'darkin-glow', 'hextech-glow', 'disabled-slot');
 
       if (!pl.alive) { slotEl.classList.add('disabled-slot'); continue; }
 
       if (k === 'D' || k === 'F') {
-        if (pl.spells[k] === 'ghost' && pl.ghostTimer > 0) slotEl.classList.add('ready-glow');
+        const spId = pl.spells[k];
+        const stkEl = document.getElementById(`stk-${k}`);
+        if (stkEl) stkEl.textContent = spId === 'smite' ? `${450 + (pl.level - 1) * 45}` : '';
+        if (spId === 'ghost' && pl.ghostTimer > 0) slotEl.classList.add('ready-glow');
+        if (spId === 'smite' && cd <= 0) {
+          const hasSmiteTarget = (en.alive && en.untargetableTimer <= 0 && !isUnitStealthed(en) && dist(pl.x, pl.y, en.x, en.y) <= 440)
+            || state.minions.some(m => m.alive && m.team !== pl.team && dist(pl.x, pl.y, m.x, m.y) <= 440)
+            || (state.gameMode === '5v5' && state.neutralMonsters.some(nm => nm.alive && nm.untargetableTimer <= 0 && dist(pl.x, pl.y, nm.x, nm.y) <= 440));
+          if (hasSmiteTarget) slotEl.classList.add('amber-glow');
+        }
         continue;
       }
 
       if (pl.id === 'masteryi') {
-        if (k === 'Q' && cd <= 0 && en.alive && dist(pl.x, pl.y, en.x, en.y) <= 355 && pl.mana >= 50) slotEl.classList.add('ready-glow');
+        const hasYiQTgt = (en.alive && en.untargetableTimer <= 0 && !isUnitStealthed(en) && dist(pl.x, pl.y, en.x, en.y) <= 355)
+          || state.minions.some(m => m.alive && m.team !== pl.team && dist(pl.x, pl.y, m.x, m.y) <= 355)
+          || (state.gameMode === '5v5' && state.neutralMonsters.some(nm => nm.alive && nm.untargetableTimer <= 0 && dist(pl.x, pl.y, nm.x, nm.y) <= 355));
+        if (k === 'Q' && cd <= 0 && hasYiQTgt && pl.mana >= 50) slotEl.classList.add('ready-glow');
         if (k === 'W' && pl.yiMeditate) slotEl.classList.add('ready-glow');
         if (k === 'E' && pl.yiWujuTimer > 0) slotEl.classList.add('ult-glow');
         if (k === 'R' && pl.yiHighlanderTimer > 0) slotEl.classList.add('ult-glow');
@@ -11059,6 +12950,48 @@
         if (k === 'R' && pl.jayceFormProc > 0) slotEl.classList.add('hextech-glow');
         const jcCost = { Q: 50, W: 40, E: 50, R: 0 };
         if (cd <= 0 && pl.mana < jcCost[k]) slotEl.classList.add('disabled-slot');
+      } else if (pl.id === 'ahri') {
+        if (k === 'W' && pl.ahriWTimer > 0) slotEl.classList.add('ready-glow');
+        if (k === 'R' && pl.ahriRUntil > 0 && pl.ahriRCharges > 0) slotEl.classList.add('ult-glow');
+        const ahriRecastR = pl.ahriRUntil > 0 && pl.ahriRCharges > 0;
+        const ahriCost = { Q: 55, W: 35, E: 60, R: ahriRecastR ? 0 : 90 };
+        if ((cd <= 0 || isRecastReady) && pl.mana < ahriCost[k]) slotEl.classList.add('disabled-slot');
+      } else {
+        const VALID_GLOWS = new Set(['ready-glow', 'shadow-glow', 'ult-glow', 'crimson-glow', 'emerald-glow', 'amber-glow', 'magenta-glow', 'slate-glow', 'ember-glow', 'volt-glow', 'light-glow', 'darkin-glow', 'hextech-glow']);
+        const glowVal = pluginHud && pluginHud.glows && pluginHud.glows[k];
+        if (glowVal === true) slotEl.classList.add(k === 'R' ? 'ult-glow' : 'ready-glow');
+        else if (typeof glowVal === 'string' && VALID_GLOWS.has(glowVal)) slotEl.classList.add(glowVal);
+        else if (pluginRecast) slotEl.classList.add(k === 'R' ? 'ult-glow' : 'ready-glow');
+        if (pluginHud && pluginHud.disabled && pluginHud.disabled[k]) {
+          slotEl.classList.add('disabled-slot');
+        } else if (cd <= 0 || isRecastReady) {
+          const pRes = (plPlugin && plPlugin.info && plPlugin.info.res) || '';
+          if (pluginHud && pluginHud.costs && Number.isFinite(pluginHud.costs[k])) {
+            if (/NĂNG LƯỢNG/i.test(pRes) && pl.mana < pluginHud.costs[k]) slotEl.classList.add('disabled-slot');
+            else if (/NỘI NĂNG/i.test(pRes) && pl.energy < pluginHud.costs[k]) slotEl.classList.add('disabled-slot');
+          } else if (plPlugin && plPlugin.manaCosts && Number.isFinite(plPlugin.manaCosts[k]) && pl.mana < plPlugin.manaCosts[k]) {
+            slotEl.classList.add('disabled-slot');
+          } else if (plPlugin && plPlugin.energyCosts && Number.isFinite(plPlugin.energyCosts[k]) && pl.energy < plPlugin.energyCosts[k]) {
+            slotEl.classList.add('disabled-slot');
+          }
+        }
+      }
+    }
+
+    const bMask = document.getElementById('cd-B');
+    if (bMask) {
+      const bSlot = bMask.parentElement;
+      const bStk = document.getElementById('stk-B');
+      bMask.style.opacity = '0';
+      bSlot.classList.remove('ready-glow', 'disabled-slot');
+      if (!pl.alive) {
+        bSlot.classList.add('disabled-slot');
+        if (bStk) bStk.textContent = '';
+      } else if (pl.recall) {
+        bSlot.classList.add('ready-glow');
+        if (bStk) bStk.textContent = `${pl.recall.timer.toFixed(1)}s`;
+      } else if (bStk) {
+        bStk.textContent = '';
       }
     }
 
@@ -11102,9 +13035,12 @@
 
   function findClickedEnemyEntity(team, wx, wy) {
     let clicked = null;
-    const opp = team === 'blue' ? state.fighters.red : state.fighters.blue;
-    if (opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp) && dist(wx, wy, opp.x, opp.y) <= opp.r + 24) {
-      clicked = opp;
+    let bestOppD = Infinity;
+    for (const opp of getEnemyChampions(team)) {
+      if (opp && opp.alive && opp.untargetableTimer <= 0 && !isUnitStealthed(opp)) {
+        const dc = dist(wx, wy, opp.x, opp.y);
+        if (dc <= opp.r + 24 && dc < bestOppD) { bestOppD = dc; clicked = opp; }
+      }
     }
     if (!clicked) {
       let bestD = Infinity;
@@ -11112,6 +13048,15 @@
         if (m.alive && m.team !== team) {
           const dm = dist(wx, wy, m.x, m.y);
           if (dm <= m.r + 16 && dm < bestD) { bestD = dm; clicked = m; }
+        }
+      }
+    }
+    if (!clicked && state.gameMode === '5v5') {
+      let bestNmD = Infinity;
+      for (const nm of state.neutralMonsters) {
+        if (nm && nm.alive) {
+          const dn = dist(wx, wy, nm.x, nm.y);
+          if (dn <= nm.r + 18 && dn < bestNmD) { bestNmD = dn; clicked = nm; }
         }
       }
     }
@@ -11130,11 +13075,13 @@
   function applyPlayerCommand(team, cmd, isLocal) {
     const pl = state.fighters[team];
     if (!pl || !pl.alive || !cmd) return;
+    withFeedback(team === getLocalTeam(), () => {
 
     if (cmd.type === 'click') {
       if (pl.tauntTimer > 0 || pl.fearTimer > 0 || pl.blitzGrab) return;
       if (pl.rChannel) pl.rChannel = null;
       if (pl.yiMeditate) pl.yiMeditate = null;
+      if (pl.recall) pl.recall = null;
       const clicked = findClickedEnemyEntity(team, cmd.wx, cmd.wy);
       if (cmd.btn === 2) {
         const effRange = getEffectiveAttackRange(pl);
@@ -11160,6 +13107,7 @@
       if (isLocal) state.attackRangeFlash = 0.65;
       if (pl.rChannel) pl.rChannel = null;
       if (pl.yiMeditate) pl.yiMeditate = null;
+      if (pl.recall) pl.recall = null;
       const effRange = getEffectiveAttackRange(pl);
       const inRange = getEnemyUnits(pl.team, true).filter(
         eu => !isUnitStealthed(eu) && dist(pl.x, pl.y, eu.x, eu.y) <= effRange + eu.r
@@ -11193,8 +13141,22 @@
       }
     } else if (cmd.type === 'S') {
       if (pl.tauntTimer > 0 || pl.fearTimer > 0 || pl.blitzGrab) return;
-      pl.rChannel = null; pl.yiMeditate = null; pl.moveTarget = null; pl.attackTarget = null; pl.attackMove = false; pl.standAttack = false;
+      pl.rChannel = null; pl.yiMeditate = null; pl.recall = null; pl.moveTarget = null; pl.attackTarget = null; pl.attackMove = false; pl.standAttack = false;
+    } else if (cmd.type === 'B') {
+      if (pl.recall) return;
+      if (pl.airborneTimer > 0 || pl.stunTimer > 0 || pl.tauntTimer > 0 || pl.rootTimer > 0 || pl.fearTimer > 0 || pl.silenceTimer > 0) return;
+      if (pl.ultAnim || pl.rDash || pl.eDash || pl.qDash || pl.wDash || pl.kickSlide || pl.rWindup || pl.j4EqDash || pl.jaxQDash || pl.yiAlpha || pl.vayneQDash || pl.yoneQ3Dash || pl.yoneEDash || pl.yoneRWindup || pl.rivenQDash || pl.rivenEDash || pl.rammusRJump || pl.lbWDash || pl.lockeEDash || pl.shyRJump || pl.lucianEDash || pl.naafiriEDash || pl.naafiriRWindup || pl.naafiriRDash || pl.jayceQJump || isPluginDashing(pl) || pl.blitzGrab) return;
+      pl.moveTarget = null;
+      pl.attackTarget = null;
+      pl.attackMove = false;
+      pl.standAttack = false;
+      pl.rChannel = null;
+      pl.yiMeditate = null;
+      pl.recall = { timer: 4.5, maxTimer: 4.5, age: 0 };
+      addFloatText(pl.x, pl.y - 24, 'BIẾN VỀ... (4.5s)', '#38bdf8', 13.5);
+      SFX.recallStart();
     }
+    });
   }
 
   function sendOrApplyCommand(cmd) {
@@ -11285,6 +13247,10 @@
     } else if (k === 'S') {
       if (pl.tauntTimer > 0 || pl.fearTimer > 0 || pl.blitzGrab) return;
       sendOrApplyCommand({ type: 'S' });
+    } else if (e.code === 'KeyB' || k === 'B') {
+      if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+      e.preventDefault();
+      sendOrApplyCommand({ type: 'B' });
     }
   });
   window.addEventListener('keyup', e => {
@@ -11306,6 +13272,8 @@
       if (slot === 'D' || slot === 'F') {
         const sp = SPELL_META[localSpells[slot]];
         if (sp) m = { name: `${sp.name} (${slot})`, meta: sp.meta, desc: sp.desc };
+      } else if (slot === 'B') {
+        m = { name: 'Biến Về (B)', meta: 'Vận sức: 4.5s | Dịch chuyển về Tế Đàn', desc: 'Vận sức trong 4.5s để dịch chuyển về Tế Đàn và hồi phục nhanh Máu / Năng Lượng / Nội Năng. Di chuyển, dùng chiêu hoặc nhận sát thương sẽ hủy Biến Về.' };
       } else {
         m = SKILL_META[localChamp][slot];
       }
@@ -11319,7 +13287,11 @@
       if (slot !== 'P' && !state.roundOver && !state.inChampSelect) {
         const pl = getPlayer();
         if (!pl || !pl.alive) return;
-        const en = getEnemy();
+        if (slot === 'B') {
+          sendOrApplyCommand({ type: 'B' });
+          return;
+        }
+        const en = getOpponent(pl);
         const enTur = getEnemyTurret(pl.team);
         const tx = (en && en.alive) ? en.x : enTur.x;
         const ty = (en && en.alive) ? en.y : enTur.y;
@@ -11332,6 +13304,46 @@
     SFX.init(); SFX.uiClick();
     openChampSelect();
     if (isNetHost()) window.GameNet.send({ t: 'lobbyOpen' });
+  });
+  const championFolderInput = document.getElementById('champion-folder-input');
+  document.getElementById('btn-load-champions').addEventListener('click', () => championFolderInput.click());
+  championFolderInput.addEventListener('change', async () => {
+    const files = Array.from(championFolderInput.files || []).filter(f => /\.js$/i.test(f.name));
+    let added = 0, failed = [];
+    for (const file of files) {
+      const id = file.name.replace(/\.js$/i, '').toLowerCase();
+      if (CHAMPIONS[id]) continue;
+      try {
+        const idsBefore = new Set(Object.keys(CHAMPIONS));
+        const code = await file.text();
+        const script = document.createElement('script');
+        script.textContent = `${code}\n//# sourceURL=${file.name}`;
+        document.body.appendChild(script);
+        script.remove();
+        const addedId = Object.keys(CHAMPIONS).find(key => !idsBefore.has(key));
+        const def = addedId && CHAMPIONS[addedId];
+        if (!def || !def.info || !def.growth || !def.skills || !def.draw || !def.drawPortrait || !def.drawSkillIcon) {
+          if (addedId) {
+            delete CHAMPIONS[addedId];
+            const invalidIndex = CHAMP_LIST.indexOf(addedId);
+            if (invalidIndex >= 0) CHAMP_LIST.splice(invalidIndex, 1);
+          }
+          failed.push(file.name); continue;
+        }
+        CHAMPION_LIST.push(def);
+        registerChampionRuntime(def);
+        added++;
+      } catch (err) { failed.push(file.name); console.error('Không nạp được tướng:', file.name, err); }
+    }
+    if (added) {
+      initChampSelectUI();
+      refreshChampSelectUI();
+    }
+    const msg = added
+      ? `Đã nạp ${added} tướng mới. Mở sảnh chọn tướng để sử dụng.`
+      : 'Không tìm thấy tướng mới hợp lệ trong thư mục đã chọn.';
+    alert(failed.length ? `${msg}\nKhông nạp được: ${failed.join(', ')}` : msg);
+    championFolderInput.value = '';
   });
   document.getElementById('btn-mode').addEventListener('click', () => {
     SFX.init(); SFX.uiClick();
@@ -11359,9 +13371,13 @@
     btn.textContent = `AI: ${state.aiEnabled ? 'Bật' : 'Tắt'}`;
     btn.classList.toggle('off-state', !state.aiEnabled);
     const ai = getEnemy();
-    if (ai && !state.aiEnabled) {
-      ai.moveTarget = null; ai.attackTarget = null; ai.rChannel = null; ai.yiMeditate = null;
-      if (ai.alive && !state.inChampSelect) addFloatText(ai.x, ai.y - 20, 'AI ĐÃ TẮT', '#cbd5e1', 13);
+    if (!state.aiEnabled) {
+      for (const ch of getAllChampions()) {
+        if (ch && !ch.isPlayerControlled) {
+          ch.moveTarget = null; ch.attackTarget = null; ch.rChannel = null; ch.yiMeditate = null;
+        }
+      }
+      if (ai && ai.alive && !state.inChampSelect) addFloatText(ai.x, ai.y - 20, 'AI ĐÃ TẮT', '#cbd5e1', 13);
     } else if (ai) {
       aiThinkTimer = 0;
       if (ai.alive && !state.inChampSelect) addFloatText(ai.x, ai.y - 20, 'AI ĐÃ BẬT', '#4ade80', 13);
